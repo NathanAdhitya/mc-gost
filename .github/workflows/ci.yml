@@ -29,6 +29,8 @@ jobs:
         run: npm ci --prefix frontend
 
       - name: Generate Wails bindings
+        env:
+          CGO_ENABLED: '0'
         run: go run github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0 generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
 
       - name: Build frontend

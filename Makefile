@@ -6,7 +6,7 @@ VERSION ?= dev
 all: test build-linux
 
 bindings:
-	$(WAILS3) generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
+	CGO_ENABLED=0 $(WAILS3) generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
 
 frontend: bindings
 	npm --prefix frontend ci
