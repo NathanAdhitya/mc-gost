@@ -88,16 +88,17 @@ perf/results/
 `ping` is the target round-trip latency. Netem applies `ping/2` in each
 direction. Loss is split as half per direction. Jitter is applied per direction.
 
-| ID | Loss | Ping | Jitter | Intent |
+| ID | Loss | Ping | Jitter | Label |
 |---|---:|---:|---:|---|
 | S1 | 0% | 20 ms | 0 ms | inter-city |
-| S2 | 0.1% | 20 ms | 2 ms | mild jitter |
+| S2 | 0.1% | 20 ms | 2 ms | inter-city lossy |
 | S3 | 0.5% | 60 ms | 10 ms | same country |
-| S4 | 1% | 60 ms | 20 ms | lossy same country |
+| S4 | 1% | 60 ms | 20 ms | same country lossy |
 | S5 | 1% | 250 ms | 20 ms | Australia |
-| S6 | 5% | 300 ms | 50 ms | Australia on spotty mobile |
+| S6 | 5% | 300 ms | 50 ms | Australia mobile |
 
-The exact conditions live in `perf.go` (`Conditions`).
+The `Label` strings, IDs, loss, ping, and jitter live in `perf.go`
+(`Conditions`) and are shown in charts and reports.
 
 ## Topology
 

@@ -37,7 +37,7 @@ func main() {
 		err = runProxy(ctx, os.Args[2:])
 	case "conditions":
 		for _, c := range perf.Conditions {
-			fmt.Printf("%s  loss=%.3g%% rtt=%dms jitter=%dms\n", c.ID, c.LossPct, c.RTTMs, c.JitterMs)
+			fmt.Printf("%s  %-20s loss=%.3g%% rtt=%dms jitter=%dms\n", c.ID, c.Label, c.LossPct, c.RTTMs, c.JitterMs)
 		}
 	default:
 		usage()

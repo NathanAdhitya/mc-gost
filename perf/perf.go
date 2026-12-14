@@ -28,9 +28,11 @@ const (
 
 // Condition is one emulated WAN condition. RTTMs is the target round-trip
 // latency. Netem applies RTT/2 in each direction. LossPct is split across the
-// two directions. JitterMs is applied per direction.
+// two directions. JitterMs is applied per direction. Label is the short
+// human-readable name shown in charts and reports.
 type Condition struct {
 	ID       string  `json:"id"`
+	Label    string  `json:"label"`
 	LossPct  float64 `json:"lossPct"`
 	RTTMs    int     `json:"rttMs"`
 	JitterMs int     `json:"jitterMs"`
@@ -38,17 +40,17 @@ type Condition struct {
 
 // Conditions are the six requested test points.
 var Conditions = []Condition{
-	{ID: "S1", LossPct: 0, RTTMs: 20, JitterMs: 0},
-	{ID: "S2", LossPct: 0.1, RTTMs: 20, JitterMs: 2},
-	{ID: "S3", LossPct: 0.5, RTTMs: 60, JitterMs: 10},
-	{ID: "S4", LossPct: 1, RTTMs: 60, JitterMs: 20},
-	{ID: "S5", LossPct: 1, RTTMs: 250, JitterMs: 20},
-	{ID: "S6", LossPct: 5, RTTMs: 300, JitterMs: 50},
+	{ID: "S1", Label: "inter-city", LossPct: 0, RTTMs: 20, JitterMs: 0},
+	{ID: "S2", Label: "inter-city lossy", LossPct: 0.1, RTTMs: 20, JitterMs: 2},
+	{ID: "S3", Label: "same country", LossPct: 0.5, RTTMs: 60, JitterMs: 10},
+	{ID: "S4", Label: "same country lossy", LossPct: 1, RTTMs: 60, JitterMs: 20},
+	{ID: "S5", Label: "Australia", LossPct: 1, RTTMs: 250, JitterMs: 20},
+	{ID: "S6", Label: "Australia mobile", LossPct: 5, RTTMs: 300, JitterMs: 50},
 }
 
-// Label is a compact chart/report label.
-func (c Condition) Label() string {
-	return fmt.Sprintf("%s  %.3g%% / %dms / %dms", c.ID, c.LossPct, c.RTTMs, c.JitterMs)
+// Title is the full report label: ID, human label, and numeric conditions.
+func (c Condition) Title() string {
+	return fmt.Sprintf("%s · %s · %.3g%% / %dms / %dms", c.ID, c.Label, c.LossPct, c.RTTMs, c.JitterMs)
 }
 
 // ConditionByID returns the condition or false.

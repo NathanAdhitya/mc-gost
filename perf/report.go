@@ -124,14 +124,14 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 				continue
 			}
 			fmt.Fprintf(&b, "| %s | %s | %.1f ms | %.1f ms | %d | %.2f | %.2f | %.2fx | %.1f | %d |\n",
-				c.Label(), mode, st.median(), st.p95(), st.missed,
+				c.Title(), mode, st.median(), st.p95(), st.missed,
 				st.appMiB(), st.wireMiB(), st.overhead(), st.throughputKiB(), st.failures)
 		}
 	}
 	fmt.Fprintf(&b, "\n## RTT\n\n")
 	fmt.Fprintf(&b, "![RTT median](rtt-median.svg)\n\n![RTT p95](rtt-p95.svg)\n\n")
 	for _, c := range opts.Scenarios {
-		fmt.Fprintf(&b, "### %s\n\n![%s RTT over time](rtt-%s.svg)\n\n", c.Label(), c.ID, strings.ToLower(c.ID))
+		fmt.Fprintf(&b, "### %s\n\n![%s RTT over time](rtt-%s.svg)\n\n", c.Title(), c.ID, strings.ToLower(c.ID))
 	}
 	fmt.Fprintf(&b, "## Traffic and throughput\n\n")
 	fmt.Fprintf(&b, "![Wire traffic](traffic-wire.svg)\n\n![Wire overhead](traffic-overhead.svg)\n\n![Application throughput](throughput.svg)\n\n")
@@ -161,9 +161,10 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 	// Bar charts. Category labels are split over two lines so the six
 	// conditions never collide horizontally.
 	meta := chartMetadata(opts)
-	var cats, subs []string
+	var cats, names, subs []string
 	for _, c := range opts.Scenarios {
 		cats = append(cats, c.ID)
+		names = append(names, c.Label)
 		subs = append(subs, fmt.Sprintf("%.3g%% / %dms / %dms", c.LossPct, c.RTTMs, c.JitterMs))
 	}
 	medianPlain, medianKCP := seriesFor(opts.Scenarios, stats, func(s *modeStat) float64 { return s.median() })
@@ -173,27 +174,27 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 	thrPlain, thrKCP := seriesFor(opts.Scenarios, stats, func(s *modeStat) float64 { return s.throughputKiB() })
 
 	if err := writeGroupedBars(filepath.Join(dir, "rtt-median.svg"),
-		"Median application RTT", "Plain TCP vs GOST KCP", cats, subs, meta, "ms",
+		"Median application RTT", "Plain TCP vs GOST KCP", cats, names, subs, meta, "ms",
 		chartSeries{"plain", "#60a5fa", medianPlain}, chartSeries{"kcp", "#34d399", medianKCP}); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "rtt-p95.svg"),
-		"p95 application RTT", "Plain TCP vs GOST KCP", cats, subs, meta, "ms",
+		"p95 application RTT", "Plain TCP vs GOST KCP", cats, names, subs, meta, "ms",
 		chartSeries{"plain", "#60a5fa", p95Plain}, chartSeries{"kcp", "#34d399", p95KCP}); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "traffic-wire.svg"),
-		"WAN wire traffic per run", "Sum of both veth directions", cats, subs, meta, "MiB",
+		"WAN wire traffic per run", "Sum of both veth directions", cats, names, subs, meta, "MiB",
 		chartSeries{"plain", "#60a5fa", wirePlain}, chartSeries{"kcp", "#34d399", wireKCP}); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "traffic-overhead.svg"),
-		"Wire bytes per application byte", "Lower is better", cats, subs, meta, "x",
+		"Wire bytes per application byte", "Lower is better", cats, names, subs, meta, "x",
 		chartSeries{"plain", "#60a5fa", overPlain}, chartSeries{"kcp", "#34d399", overKCP}); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "throughput.svg"),
-		"Application throughput", "Bidirectional framed payload", cats, subs, meta, "KiB/s",
+		"Application throughput", "Bidirectional framed payload", cats, names, subs, meta, "KiB/s",
 		chartSeries{"plain", "#60a5fa", thrPlain}, chartSeries{"kcp", "#34d399", thrKCP}); err != nil {
 		return err
 	}
@@ -206,7 +207,7 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 			continue
 		}
 		if err := writeLines(filepath.Join(dir, "rtt-"+strings.ToLower(c.ID)+".svg"),
-			c.ID+" application RTT over time",
+			fmt.Sprintf("%s · %s — application RTT", c.ID, c.Label),
 			fmt.Sprintf("%.3g%% loss / %dms RTT / %dms jitter", c.LossPct, c.RTTMs, c.JitterMs),
 			meta,
 			chartSeries{"plain", "#60a5fa", plain.rtts}, chartSeries{"kcp", "#34d399", kcp.rtts}); err != nil {
@@ -233,7 +234,7 @@ func summaryMarkdown(opts RunOptions, stats map[string]map[Mode]*modeStat) strin
 			continue
 		}
 		fmt.Fprintf(&b, "| %s | %.1f / %.1f ms | %.1f / %.1f ms | %.2f MiB | %.2f MiB | %.2fx |\n",
-			c.Label(), p.median(), p.p95(), k.median(), k.p95(), p.wireMiB(), k.wireMiB(), k.overhead())
+			c.Title(), p.median(), p.p95(), k.median(), k.p95(), p.wireMiB(), k.wireMiB(), k.overhead())
 	}
 	fmt.Fprintf(&b, "\nArtifacts: `report.md`, `data.json`, `rtt-*.svg`, `traffic-*.svg`, `throughput.svg`.\n")
 	return b.String()
@@ -308,7 +309,7 @@ const (
 	mB   = 142
 )
 
-func writeGroupedBars(path, title, subtitle string, cats, subs []string, meta chartMeta, unit string, series ...chartSeries) error {
+func writeGroupedBars(path, title, subtitle string, cats, names, subs []string, meta chartMeta, unit string, series ...chartSeries) error {
 	var maxV float64
 	for _, s := range series {
 		for _, v := range s.values {
@@ -351,9 +352,18 @@ func writeGroupedBars(path, title, subtitle string, cats, subs []string, meta ch
 		label := cat
 		fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="13" font-weight="600" text-anchor="middle" fill="#cbd5e1">%s</text>`+"\n",
 			x0+groupW/2, float64(mT+plotH+22), html.EscapeString(label))
+		nameLines := []string(nil)
+		if i < len(names) {
+			nameLines = wrapLabel(names[i], 20)
+		}
+		for j, line := range nameLines {
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="11" text-anchor="middle" fill="#cbd5e1">%s</text>`+"\n",
+				x0+groupW/2, float64(mT+plotH+39+j*14), html.EscapeString(line))
+		}
 		if i < len(subs) {
-			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="11" text-anchor="middle" fill="#8b93a1">%s</text>`+"\n",
-				x0+groupW/2, float64(mT+plotH+39), html.EscapeString(subs[i]))
+			y := mT + plotH + 39 + len(nameLines)*14
+			fmt.Fprintf(&b, `<text x="%.1f" y="%d" font-size="10" text-anchor="middle" fill="#8b93a1">%s</text>`+"\n",
+				x0+groupW/2, y, html.EscapeString(subs[i]))
 		}
 	}
 	legend(&b, series)
@@ -460,4 +470,40 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// wrapLabel wraps a short scenario label into at most two lines. Longer labels
+// are truncated with an ellipsis so adjacent chart categories cannot overlap.
+func wrapLabel(s string, max int) []string {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return nil
+	}
+	var lines []string
+	cur := ""
+	for _, f := range fields {
+		if len([]rune(f)) > max {
+			f = string([]rune(f)[:max-1]) + "…"
+		}
+		if cur == "" {
+			cur = f
+			continue
+		}
+		if len([]rune(cur))+1+len([]rune(f)) <= max {
+			cur += " " + f
+			continue
+		}
+		lines = append(lines, cur)
+		cur = f
+		if len(lines) == 2 {
+			break
+		}
+	}
+	if len(lines) < 2 && cur != "" {
+		lines = append(lines, cur)
+	}
+	if len(lines) == 2 && cur != "" && lines[1] != cur {
+		lines[1] += "…"
+	}
+	return lines
 }
