@@ -1,0 +1,198 @@
+# mc-gost performance harness
+
+This is a self-contained, synthetic comparison of:
+
+- **plain** — a Minecraft-style TCP client directly to a mock server, and
+- **kcp** — the real `internal/proxy` + `internal/gosttunnel` client through the
+  real GOST `forward` + `kcp` fixture to the same mock server.
+
+It emulates WAN conditions with Linux `tc netem`, exercises keepalive-style RTT
+and bidirectional gameplay/chunk traffic, measures wire bytes, and writes SVG
+charts plus a Markdown report.
+
+It is intentionally **not** part of the GitHub-hosted CI. It needs privileged
+container capabilities for network namespaces and netem, and may be noisy on
+shared runners. Run it on a dedicated Linux host or a self-hosted runner.
+
+## Quick start (Podman)
+
+Requirements:
+
+- Linux with Podman and `podman-compose`
+- rootless or rootful Podman
+- a host kernel with `netem` available (standard for modern distros)
+
+The service is privileged because nested network namespaces, veth pairs, and
+netem require it. It uses `network_mode: none` and only bind-mounts the results
+directory. Run it only against trusted repository code.
+
+```bash
+./perf/run.sh
+```
+
+This builds the image and runs all six conditions, three repetitions each. The
+results are written to `perf/results/`.
+
+Quick smoke run:
+
+```bash
+PERF_REPS=1 PERF_DURATION=3s PERF_SCENARIOS=S1 ./perf/run.sh
+```
+
+For a local functional check without Podman or root (no netem, loopback only):
+
+```bash
+go run ./perf/cmd/perf run -netem=false -reps 1 -duration 2s -scenarios S1 -out /tmp/mc-gost-perf-smoke
+```
+
+On a dedicated Linux host, the harness can also run directly as root:
+
+```bash
+go build -o bin/mc-gost-perf ./perf/cmd/perf
+sudo bin/mc-gost-perf run -out perf/results
+```
+
+Or without the wrapper:
+
+```bash
+cd perf
+podman-compose up --build --force-recreate --abort-on-container-exit
+```
+
+Artifacts:
+
+```text
+perf/results/
+  report.md              full report with tables and chart links
+  summary.md             compact CI/job-summary table
+  data.json              raw per-run client + wire results
+  rtt-median.svg         grouped median RTT
+  rtt-p95.svg            grouped p95 RTT
+  rtt-s1.svg ... rtt-s6.svg
+  traffic-wire.svg       wire MiB per run
+  traffic-overhead.svg   wire/app ratio
+  throughput.svg         application KiB/s
+  logs/                  per-role logs and raw client JSON
+```
+
+## Test points
+
+`ping` is the target round-trip latency. Netem applies `ping/2` in each
+direction. Loss is split as half per direction. Jitter is applied per direction.
+
+| ID | Loss | Ping | Jitter | Intent |
+|---|---:|---:|---:|---|
+| S1 | 0% | 20 ms | 0 ms | inter-city |
+| S2 | 0.1% | 20 ms | 2 ms | mild jitter |
+| S3 | 0.5% | 60 ms | 10 ms | same country |
+| S4 | 1% | 60 ms | 20 ms | lossy same country |
+| S5 | 1% | 250 ms | 20 ms | Australia |
+| S6 | 5% | 300 ms | 50 ms | Australia on spotty mobile |
+
+The exact conditions live in `perf.go` (`Conditions`).
+
+## Topology
+
+```text
+             client-side namespace A                  server-side namespace B
+ ┌─────────────────────────────────────┐   ┌────────────────────────────────────┐
+ │  plain: mock client ────────────────┼───┼─► mock server                      │
+ │                                     │   │                                    │
+ │  kcp:  mock client ─► mc-gost proxy │   │  GOST forward+kcp ─► mock upstream │
+ │                         │           │   │          ▲                         │
+ │                         └─ KCP UDP ─┼───┼──────────┘                         │
+ └─────────────────────────────────────┘   └────────────────────────────────────┘
+                         veth + tc netem on both directions
+```
+
+The client/proxy and GOST/upstream local hops are loopback inside their
+namespaces. Only the WAN path crosses the impaired veth pair, which keeps the
+comparison meaningful.
+
+The GOST fixture sends PROXY v2; the mock upstream consumes and validates the
+header before reading Minecraft frames.
+
+## Workload
+
+- Modern handshake + Login Start (state 2), protocol 763.
+- Keepalive-style ping/pong every 250 ms. RTT is measured at the client around
+  the full application round trip, which is the closest synthetic analogue to
+  the latency number a Minecraft client shows.
+- Bidirectional framed traffic: roughly 64 KiB/s client and 128 KiB/s server
+  (defaults), capped rather than blasted so latency and loss dominate. Data
+  payloads are pseudo-random so KCP stream compression cannot game the traffic
+  comparison.
+- Default duration 10 s; three repetitions per condition and mode.
+
+Tune with environment variables:
+
+```bash
+PERF_REPS=5 PERF_DURATION=20s PERF_SCENARIOS=S1,S3,S6 ./perf/run.sh
+```
+
+For custom KCP/FEC flags, run the container directly:
+
+```bash
+cd perf
+podman-compose build
+podman-compose run --rm perf run -out /out -scenarios S1 -reps 1 -duration 5s \
+  -fec-data 10 -fec-parity 3
+```
+
+## Metrics and caveats
+
+- **RTT**: client-measured application ping/pong; median and p95 across samples
+  and repetitions. Missed pings are counted separately.
+- **app**: framed payload bytes at the client, both directions.
+- **wire**: sum of `tx_bytes` on both veth interfaces. This includes TCP/UDP/IP,
+  retransmissions, KCP FEC, and KCP/smux overhead.
+- **overhead**: wire/app.
+- **throughput**: application bytes divided by workload duration.
+
+This is a synthetic workload, not a real Minecraft client. Netem is a
+statistical model and does not reproduce every carrier, middlebox, or Wi-Fi
+failure. Discovery/TLS config setup is excluded (the proxy uses a static
+config), so the numbers measure the connection/tunnel data path. Use the output
+for relative comparisons and regression tracking, not as an absolute promise.
+Run on an otherwise idle host and keep the Podman version, kernel, KCP FEC, and
+workload settings fixed when comparing runs.
+
+KCP defaults: `mode: fast`, AES, FEC 10/3, smux v1, MTU 1350, `nocomp: true`
+(perf-only, so repetitive synthetic frames are not compressed), and pseudo-random
+data payloads. Plain uses the same workload over TCP. The server-side KCP key is
+a public perf-only value.
+
+## CI integration (optional)
+
+The harness does not modify the repository's GitHub workflows. On a separate
+self-hosted Linux machine or CI runner, run the wrapper and publish the files.
+See `perf/ci-example.yml` (example only; self-hosted runner required):
+
+```yaml
+- run: ./perf/run.sh
+- uses: actions/upload-artifact@v4
+  with:
+    name: mc-gost-perf
+    path: perf/results/
+- run: cat perf/results/summary.md >> "$GITHUB_STEP_SUMMARY"
+```
+
+`summary.md` is also appended automatically when `GITHUB_STEP_SUMMARY` is set
+inside the harness process, but the wrapper/shell example above is the simplest
+way to surface it.
+
+Do not run this job on GitHub-hosted runners; it requires privileged networking
+and is intentionally isolated from the normal CI billing path.
+
+## Troubleshooting
+
+- `netem mode needs root` — the compose service must be privileged; check
+  Podman's `privileged` support.
+- `mount of /sys failed` from `ip netns exec` — the harness uses `nsenter`
+  instead; make sure the runtime image has `util-linux`.
+- No output / permission denied on results — ensure `perf/results` exists and
+  the Podman user can write it. SELinux users get the `:Z` mount flag in the
+  Compose file. Rootful Podman may leave root-owned result files; rootless
+  Podman is recommended.
+- High variance — pin CPU frequency where possible, close other workloads, and
+  use more repetitions. Cgroup CPU limits affect both paths.

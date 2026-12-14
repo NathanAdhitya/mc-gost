@@ -1,0 +1,17 @@
+# Build the perf harness without Wails or CGO, then run it in a small Linux
+# image with iproute2 and nsenter.
+FROM docker.io/library/golang:1.27-alpine AS build
+WORKDIR /src
+ENV CGO_ENABLED=0
+COPY go.mod go.sum ./
+RUN go mod download
+COPY internal internal
+COPY perf perf
+RUN go build -trimpath -ldflags="-s -w" -o /out/mc-gost-perf ./perf/cmd/perf
+
+FROM docker.io/library/alpine:3.22
+RUN apk add --no-cache iproute2 util-linux
+COPY --from=build /out/mc-gost-perf /usr/local/bin/mc-gost-perf
+WORKDIR /out
+ENTRYPOINT ["mc-gost-perf"]
+CMD ["run", "-out", "/out"]

@@ -1,0 +1,21 @@
+# EXAMPLE ONLY — do not enable on GitHub-hosted runners.
+# Copy this into your own CI system or a self-hosted runner configuration.
+name: perf
+
+on:
+  workflow_dispatch:
+
+jobs:
+  perf:
+    runs-on: [self-hosted, linux, perf]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run synthetic network performance harness
+        run: ./perf/run.sh
+      - name: Publish charts and raw data
+        uses: actions/upload-artifact@v4
+        with:
+          name: mc-gost-perf
+          path: perf/results/
+      - name: Publish summary table
+        run: cat perf/results/summary.md >> "$GITHUB_STEP_SUMMARY"

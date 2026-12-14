@@ -140,6 +140,19 @@ go vet ./...
 E2E tests are self-contained: real DNS packets, a TLS config server, a GOST
 `forward` + `kcp` fixture, PROXY v2 assertions, and mock Minecraft clients.
 
+## Performance harness
+
+`perf/` contains a self-hosted, Podman-based network performance harness. It
+compares direct TCP with the real mc-gost/GOST KCP path under six `tc netem`
+conditions and writes RTT/traffic SVG charts plus a Markdown report.
+
+```bash
+./perf/run.sh
+```
+
+See `perf/README.md` for the topology, test points, artifacts, and CI example.
+It is intentionally not part of the GitHub-hosted workflows.
+
 ## License
 
 BSD-3-Clause. See `LICENSE`.

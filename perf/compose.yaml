@@ -1,0 +1,23 @@
+services:
+  perf:
+    build:
+      context: ..
+      dockerfile: perf/Containerfile
+    image: localhost/mc-gost-perf:latest
+    # The harness creates two nested network namespaces, a veth pair, and
+    # netem qdiscs inside this container. Rootless Podman supports this with a
+    # privileged container; no host network is needed.
+    privileged: true
+    network_mode: none
+    volumes:
+      - ./results:/out:Z
+    command:
+      - run
+      - -out
+      - /out
+      - -reps
+      - ${PERF_REPS:-3}
+      - -duration
+      - ${PERF_DURATION:-10s}
+      - -scenarios
+      - ${PERF_SCENARIOS:-all}
