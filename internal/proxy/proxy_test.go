@@ -1,0 +1,437 @@
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"runtime"
+	"testing"
+	"time"
+
+	"mc-gost/internal/config"
+	"mc-gost/internal/logging"
+)
+
+func TestSyntheticStatusFirstPing(t *testing.T) {
+	release := make(chan struct{})
+	disc := &fakeDiscovery{
+		get: func(ctx context.Context, _, _ string) (config.Config, error) {
+			select {
+			case <-release:
+				return config.Config{}, errors.New("offline")
+			case <-ctx.Done():
+				return config.Config{}, ctx.Err()
+			}
+		},
+	}
+	s := startTestServer(t, Options{
+		Discovery:        disc,
+		Tunnels:          &fakeTunnels{},
+		HandshakeTimeout: time.Second,
+	})
+	conn := dialServer(t, s)
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+
+	if _, err := conn.Write(append(handshakeBytes("mc.example.com", 778, 1), statusRequestBytes()...)); err != nil {
+		t.Fatal(err)
+	}
+	payload := readTestPacket(t, br)
+	if payload[0] != 0 {
+		t.Fatalf("status packet id = %d", payload[0])
+	}
+	jsonLen, n := readTestVarInt(t, payload[1:])
+	body := payload[1+n:]
+	if int(jsonLen) != len(body) {
+		t.Fatalf("json length %d != %d", jsonLen, len(body))
+	}
+	var status struct {
+		Version struct {
+			Name     string `json:"name"`
+			Protocol int32  `json:"protocol"`
+		} `json:"version"`
+		Description any `json:"description"`
+	}
+	if err := json.Unmarshal(body, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Version.Name != "mc-gost" || status.Version.Protocol != 778 {
+		t.Fatalf("unexpected synthetic status: %+v", status)
+	}
+
+	ping := []byte{0x01, 1, 2, 3, 4, 5, 6, 7, 8}
+	if err := writePacket(conn, ping); err != nil {
+		t.Fatal(err)
+	}
+	pong := readTestPacket(t, br)
+	if string(pong) != string(ping) {
+		t.Fatalf("pong = %x, want %x", pong, ping)
+	}
+	close(release)
+}
+
+func TestForwardsHandshakeAndReadAheadExactly(t *testing.T) {
+	cfg := testConfig()
+	disc := &fakeDiscovery{cached: &cfg}
+	tun := &fakeTunnels{queue: make(chan net.Conn, 1)}
+	s := startTestServer(t, Options{Discovery: disc, Tunnels: tun})
+
+	client := dialServer(t, s)
+	defer client.Close()
+	// Handshake, status request, and a follow-up ping in one write. The proxy
+	// must replay the exact bytes it read and continue with the rest.
+	handshake := handshakeBytes("mc.example.com", 763, 2)
+	login := []byte{0x10, 0x00, 0x07, 'C', 'r', 'e', 'e', 'p', 'e', 'r'}
+	all := append(append([]byte{}, handshake...), login...)
+	if _, err := client.Write(all); err != nil {
+		t.Fatal(err)
+	}
+	var upstream net.Conn
+	select {
+	case upstream = <-tun.queue:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tunnel not dialed")
+	}
+	defer upstream.Close()
+
+	got := make([]byte, len(all))
+	if _, err := io.ReadFull(upstream, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(all) {
+		t.Fatalf("upstream bytes differ:\n got %x\nwant %x", got, all)
+	}
+	// No duplicate replay: a read-ahead byte must not be sent twice.
+	_ = upstream.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if n, err := upstream.Read(make([]byte, 1)); n > 0 {
+		t.Fatal("upstream received duplicated replay bytes")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("extra read returned %v, want timeout", err)
+	}
+	_ = upstream.SetReadDeadline(time.Time{})
+	// Downstream flows back to the client.
+	if _, err := upstream.Write([]byte("response")); err != nil {
+		t.Fatal(err)
+	}
+	resp := make([]byte, len("response"))
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.ReadFull(client, resp); err != nil {
+		t.Fatal(err)
+	}
+	if string(resp) != "response" {
+		t.Fatalf("client got %q", resp)
+	}
+}
+
+func TestLoginNeverSynthetic(t *testing.T) {
+	disc := &fakeDiscovery{err: errors.New("no config")}
+	s := startTestServer(t, Options{Discovery: disc, Tunnels: &fakeTunnels{}})
+	conn := dialServer(t, s)
+	defer conn.Close()
+	if _, err := conn.Write(handshakeBytes("mc.example.com", 763, 2)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1)
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Read(buf); err == nil {
+		t.Fatal("login connection received a synthetic response")
+	}
+}
+
+func TestMalformedHandshakeClosed(t *testing.T) {
+	s := startTestServer(t, Options{Discovery: &fakeDiscovery{}, Tunnels: &fakeTunnels{}})
+	conn := dialServer(t, s)
+	defer conn.Close()
+	conn.Write([]byte{0x05, 0x00, 0xff, 0xff, 0xff, 0xff})
+	buf := make([]byte, 1)
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Read(buf); err == nil {
+		t.Fatal("malformed handshake stayed open")
+	}
+}
+
+func TestPauseResume(t *testing.T) {
+	s := startTestServer(t, Options{Discovery: &fakeDiscovery{}, Tunnels: &fakeTunnels{}})
+	addr := s.Snapshot().Listening
+	s.opts.ListenAddr = addr
+	s.Pause()
+	if c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
+		c.Close()
+		t.Fatal("paused listener still accepted")
+	}
+	if err := s.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("resume did not listen: %v", err)
+	}
+	c.Close()
+}
+
+func TestRetryListenAfterPortFreed(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := busy.Addr().String()
+	s := New(Options{
+		ListenAddr: addr,
+		Logger:     logging.New(logging.NewRing(100), nil),
+		Discovery:  &fakeDiscovery{},
+		Tunnels:    &fakeTunnels{},
+	})
+	if err := s.Start(); err == nil {
+		t.Fatal("Start succeeded on a busy port")
+	}
+	busy.Close()
+	if err := s.RetryListen(); err != nil {
+		t.Fatalf("RetryListen: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if got := s.Snapshot().State; got == "Error" {
+		t.Fatalf("state after retry = %q", got)
+	}
+}
+
+func TestBindFailureRecoversOnRebind(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+
+	s := New(Options{
+		ListenAddr: busy.Addr().String(),
+		Logger:     logging.New(logging.NewRing(100), nil),
+		Discovery:  &fakeDiscovery{},
+		Tunnels:    &fakeTunnels{},
+	})
+	if err := s.Start(); err == nil {
+		t.Fatal("Start succeeded on a busy port")
+	}
+	if got := s.Snapshot().State; got != "Error" {
+		t.Fatalf("state = %q, want Error", got)
+	}
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freeAddr := free.Addr().String()
+	free.Close()
+	if err := s.Rebind(freeAddr); err != nil {
+		t.Fatalf("Rebind: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	snap := s.Snapshot()
+	if snap.State == "Error" || snap.Listening == "" {
+		t.Fatalf("after rebind: %+v", snap)
+	}
+}
+
+func TestDomainLimitBookkeeping(t *testing.T) {
+	s := New(Options{PerDomainLimit: 1})
+	if !s.acquireDomain("mc.example.com") {
+		t.Fatal("first domain slot denied")
+	}
+	if s.acquireDomain("mc.example.com") {
+		t.Fatal("second domain slot allowed")
+	}
+	s.releaseDomain("mc.example.com")
+	if !s.acquireDomain("mc.example.com") {
+		t.Fatal("domain slot was not released")
+	}
+	s.releaseDomain("mc.example.com")
+}
+
+func TestAbortedConnectionsDoNotLeak(t *testing.T) {
+	s := startTestServer(t, Options{Discovery: &fakeDiscovery{}, Tunnels: &fakeTunnels{}, HandshakeTimeout: 100 * time.Millisecond})
+	time.Sleep(50 * time.Millisecond)
+	before := runtime.NumGoroutine()
+	for i := 0; i < 50; i++ {
+		c, err := net.DialTimeout("tcp", s.Snapshot().Listening, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = c.Write([]byte{0x01, 0xff})
+		_ = c.Close()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > before+5 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > before+5 {
+		t.Fatalf("goroutines grew from %d to %d", before, got)
+	}
+}
+
+func TestCloseUnblocksActiveTunnel(t *testing.T) {
+	cfg := testConfig()
+	disc := &fakeDiscovery{cached: &cfg}
+	tun := &fakeTunnels{queue: make(chan net.Conn, 1)}
+	s := startTestServer(t, Options{Discovery: disc, Tunnels: tun})
+	client := dialServer(t, s)
+	defer client.Close()
+	if _, err := client.Write(handshakeBytes("mc.example.com", 763, 2)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case up := <-tun.queue:
+		defer up.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("tunnel not dialed")
+	}
+	start := time.Now()
+	s.Close()
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Close took %s with an active tunnel", elapsed)
+	}
+}
+
+func TestBucket(t *testing.T) {
+	b := &bucket{rate: 1, burst: 3, tokens: 3}
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		if !b.allow(now) {
+			t.Fatalf("token %d denied", i)
+		}
+	}
+	if b.allow(now) {
+		t.Fatal("fourth token allowed")
+	}
+	if !b.allow(now.Add(1100 * time.Millisecond)) {
+		t.Fatal("refill did not produce a token")
+	}
+}
+
+type fakeDiscovery struct {
+	get    func(ctx context.Context, host, fallback string) (config.Config, error)
+	cached *config.Config
+	err    error
+}
+
+func (f *fakeDiscovery) Get(ctx context.Context, host, fallback string) (config.Config, error) {
+	if f.get != nil {
+		return f.get(ctx, host, fallback)
+	}
+	if f.err != nil {
+		return config.Config{}, f.err
+	}
+	if f.cached != nil {
+		return *f.cached, nil
+	}
+	return config.Config{}, errors.New("not found")
+}
+
+func (f *fakeDiscovery) Cached(string) (config.Config, bool) {
+	if f.cached == nil {
+		return config.Config{}, false
+	}
+	return *f.cached, true
+}
+
+type fakeTunnels struct {
+	queue chan net.Conn
+}
+
+func (f *fakeTunnels) Dial(context.Context, config.Config) (net.Conn, error) {
+	client, server := net.Pipe()
+	if f.queue != nil {
+		f.queue <- server
+	}
+	return client, nil
+}
+
+func startTestServer(t *testing.T, opts Options) *Server {
+	t.Helper()
+	opts.ListenAddr = "127.0.0.1:0"
+	opts.Logger = logging.New(logging.NewRing(100), nil)
+	if opts.HandshakeTimeout == 0 {
+		opts.HandshakeTimeout = time.Second
+	}
+	s := New(opts)
+	if err := s.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	waitListening(t, s)
+	return s
+}
+
+func waitListening(t *testing.T, s *Server) {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		if s.Snapshot().Listening != "" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("listener did not bind")
+}
+
+func dialServer(t *testing.T, s *Server) net.Conn {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", s.Snapshot().Listening, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func testConfig() config.Config {
+	return config.Config{
+		Version: 1, Host: "tunnel.example.com", Port: 443,
+		Crypt: "aes", Key: "0123456789abcdef", MTU: 1350,
+		SndWnd: 1024, RcvWnd: 1024, Interval: 30, Resend: 2, NC: 1, SmuxVer: 1,
+	}
+}
+
+func handshakeBytes(host string, protocol, state int32) []byte {
+	body := appendVarInt(nil, 0)
+	body = appendVarInt(body, int(protocol))
+	body = appendVarInt(body, len(host))
+	body = append(body, host...)
+	body = append(body, byte(25565>>8), byte(25565&0xff))
+	body = appendVarInt(body, int(state))
+	return append(appendVarInt(nil, len(body)), body...)
+}
+
+func statusRequestBytes() []byte {
+	return []byte{0x01, 0x00}
+}
+
+func readTestPacket(t *testing.T, br *bufio.Reader) []byte {
+	t.Helper()
+	payload, err := readPacket(br, 1<<16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func readTestVarInt(t *testing.T, b []byte) (int32, int) {
+	t.Helper()
+	r := &sliceReader{b: b}
+	v, err := readVarInt(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v, r.i
+}
+
+type sliceReader struct {
+	b []byte
+	i int
+}
+
+func (s *sliceReader) ReadByte() (byte, error) {
+	if s.i >= len(s.b) {
+		return 0, io.EOF
+	}
+	c := s.b[s.i]
+	s.i++
+	return c, nil
+}

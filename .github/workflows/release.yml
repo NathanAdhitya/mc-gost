@@ -1,0 +1,90 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Release plain binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+
+      - name: Frontend dependencies
+        run: npm ci --prefix frontend
+
+      - name: Generate bindings and frontend
+        run: |
+          "$(go env GOPATH)/bin/wails3" generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
+          npm --prefix frontend run build
+
+      - name: Tests
+        run: |
+          go test ./internal/... ./e2e/...
+          go test -race ./internal/...
+          CGO_ENABLED=0 go vet -tags purego,production ./...
+
+      - name: Cross-compile
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            GOOS=${target%/*}
+            GOARCH=${target#*/}
+            out="dist/mc-gost-${GOOS}-${GOARCH}"
+            ldflags="-s -w -X main.version=${GITHUB_REF_NAME}"
+            if [ "$GOOS" = "windows" ]; then
+              out="$out.exe"
+              ldflags="$ldflags -H windowsgui"
+            fi
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -tags purego,production -trimpath -ldflags="$ldflags" \
+              -o "$out" ./cmd/mc-gost
+          done
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          cd dist
+          cp ../README.md .
+          cp ../LICENSE .
+          tar -czf mc-gost-linux-amd64.tar.gz mc-gost-linux-amd64 README.md LICENSE
+          tar -czf mc-gost-linux-arm64.tar.gz mc-gost-linux-arm64 README.md LICENSE
+          zip -q mc-gost-windows-amd64.zip mc-gost-windows-amd64.exe README.md LICENSE
+          zip -q mc-gost-windows-arm64.zip mc-gost-windows-arm64.exe README.md LICENSE
+          sha256sum mc-gost-linux-amd64.tar.gz mc-gost-linux-arm64.tar.gz \
+            mc-gost-windows-amd64.zip mc-gost-windows-arm64.zip > checksums.txt
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/mc-gost-linux-amd64.tar.gz
+            dist/mc-gost-linux-arm64.tar.gz
+            dist/mc-gost-windows-amd64.zip
+            dist/mc-gost-windows-arm64.zip
+            dist/checksums.txt
+          body: |
+            Plain executables only. No installers, no macOS artifacts.
+
+            Windows binaries are unsigned for this release, so SmartScreen may
+            warn on first launch. Verify the SHA-256 checksums before running.

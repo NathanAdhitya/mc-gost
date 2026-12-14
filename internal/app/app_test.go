@@ -1,0 +1,419 @@
+package app
+
+import (
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strconv"
+	"testing"
+
+	"mc-gost/internal/config"
+	"mc-gost/internal/settings"
+)
+
+func intp(v int) *int    { return &v }
+func boolp(v bool) *bool { return &v }
+
+func testPaths(t *testing.T) (settingsPath, logPath, dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	return filepath.Join(dir, "settings.json"), filepath.Join(dir, "mc-gost.log"), dir
+}
+
+func newTestApp(t *testing.T, settingsPath, logPath string) *App {
+	t.Helper()
+	a, err := New(Options{
+		SettingsPath:      settingsPath,
+		LogPath:           logPath,
+		Version:           "test",
+		SkipDNSDiagnostic: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(a.Shutdown)
+	return a
+}
+
+// freeLoopbackPort releases an ephemeral port for the app to bind. There is a
+// small race with other processes; callers skip when binding fails.
+func freeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatalf("release port: %v", err)
+	}
+	return port
+}
+
+func TestNewDefaults(t *testing.T) {
+	settingsPath, logPath, dir := testPaths(t)
+	a := newTestApp(t, settingsPath, logPath)
+
+	if got := a.GetSettings(); !reflect.DeepEqual(got, settings.Default()) {
+		t.Errorf("settings = %+v, want defaults %+v", got, settings.Default())
+	}
+	st := a.Status()
+	if st.State != "Starting" {
+		t.Errorf("state = %q, want Starting before Start", st.State)
+	}
+	if st.ListenPort != settings.DefaultListenPort {
+		t.Errorf("listen port = %d", st.ListenPort)
+	}
+	if st.Version != "test" {
+		t.Errorf("version = %q", st.Version)
+	}
+	if st.Notice != "" {
+		t.Errorf("notice = %q", st.Notice)
+	}
+	if got := a.LogPath(); got != logPath {
+		t.Errorf("log path = %q, want %q", got, logPath)
+	}
+	if got := a.OpenLogDir(); got != dir {
+		t.Errorf("log dir = %q, want %q", got, dir)
+	}
+	if _, err := os.Stat(logPath); err != nil {
+		t.Errorf("log file not created: %v", err)
+	}
+}
+
+func TestSaveSettingsRoundTrip(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	port := freeLoopbackPort(t)
+	if err := (settings.Settings{ListenPort: port}).Save(settingsPath); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+	a := newTestApp(t, settingsPath, logPath)
+
+	in := a.GetSettings()
+	in.Overrides = config.Overrides{
+		MTU:        intp(1400),
+		SndWnd:     intp(512),
+		RcvWnd:     intp(768),
+		NoDelay:    intp(1),
+		Interval:   intp(20),
+		Resend:     intp(1),
+		NC:         intp(0),
+		AckNoDelay: boolp(true),
+		DSCP:       intp(46),
+	}
+	in.StartMinimized = true
+	in.LastHost = "MC.Example.COM."
+	if err := a.SaveSettings(in); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	want := in
+	want.LastHost = "mc.example.com"
+	if got := a.GetSettings(); !reflect.DeepEqual(got, want) {
+		t.Errorf("in-memory settings = %+v, want %+v", got, want)
+	}
+	loaded, err := settings.Load(settingsPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !reflect.DeepEqual(loaded, want) {
+		t.Errorf("persisted settings = %+v, want %+v", loaded, want)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(settingsPath)
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Errorf("settings mode = %o, want 600", got)
+		}
+	}
+}
+
+func TestSaveSettingsRejectsOutOfRangePort(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	a := newTestApp(t, settingsPath, logPath)
+
+	for _, port := range []int{-1, 0, 65536} {
+		in := a.GetSettings()
+		in.ListenPort = port
+		if err := a.SaveSettings(in); err == nil {
+			t.Errorf("SaveSettings accepted port %d", port)
+		}
+	}
+	if got := a.GetSettings().ListenPort; got != settings.DefaultListenPort {
+		t.Errorf("listen port changed to %d after rejected saves", got)
+	}
+	if _, err := os.Stat(settingsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("settings file written after rejected saves: %v", err)
+	}
+}
+
+func TestSaveSettingsClampsOverrides(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	a := newTestApp(t, settingsPath, logPath)
+
+	in := a.GetSettings()
+	in.Overrides = config.Overrides{
+		MTU:      intp(9000),
+		SndWnd:   intp(1),
+		RcvWnd:   intp(9999),
+		NoDelay:  intp(7),
+		Interval: intp(1),
+		Resend:   intp(9),
+		NC:       intp(4),
+		DSCP:     intp(99),
+	}
+	if err := a.SaveSettings(in); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	got := a.GetSettings().Overrides
+	checks := []struct {
+		name string
+		got  *int
+		want int
+	}{
+		{"mtu", got.MTU, 1500},
+		{"sndwnd", got.SndWnd, 64},
+		{"rcvwnd", got.RcvWnd, 2048},
+		{"nodelay", got.NoDelay, 1},
+		{"interval", got.Interval, 10},
+		{"resend", got.Resend, 2},
+		{"nc", got.NC, 1},
+		{"dscp", got.DSCP, 63},
+	}
+	for _, c := range checks {
+		if c.got == nil {
+			t.Errorf("%s is nil", c.name)
+			continue
+		}
+		if *c.got != c.want {
+			t.Errorf("%s = %d, want %d", c.name, *c.got, c.want)
+		}
+	}
+	if got.AckNoDelay != nil {
+		t.Errorf("acknodelay = %v, want nil", *got.AckNoDelay)
+	}
+
+	loaded, err := settings.Load(settingsPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Overrides.MTU == nil || *loaded.Overrides.MTU != 1500 {
+		t.Errorf("persisted mtu = %v", loaded.Overrides.MTU)
+	}
+}
+
+func TestSaveSettingsRejectsInvalidLastHost(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	a := newTestApp(t, settingsPath, logPath)
+
+	for _, host := range []string{"bad host", "127.0.0.1", "localhost"} {
+		in := a.GetSettings()
+		in.LastHost = host
+		if err := a.SaveSettings(in); err == nil {
+			t.Errorf("SaveSettings accepted last host %q", host)
+		}
+	}
+	if got := a.GetSettings().LastHost; got != "" {
+		t.Errorf("last host changed to %q after rejected saves", got)
+	}
+}
+
+func TestGetSettingsReturnsCopy(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	a := newTestApp(t, settingsPath, logPath)
+
+	in := a.GetSettings()
+	in.Overrides = config.Overrides{MTU: intp(1400), AckNoDelay: boolp(true)}
+	if err := a.SaveSettings(in); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	got := a.GetSettings()
+	got.ListenPort = 1
+	got.LastHost = "evil.example.com"
+	got.StartMinimized = true
+	*got.Overrides.MTU = 900
+	*got.Overrides.AckNoDelay = false
+	// The saved input must not stay aliased to the app's stored settings.
+	*in.Overrides.MTU = 1200
+	*in.Overrides.AckNoDelay = false
+
+	again := a.GetSettings()
+	if again.ListenPort != settings.DefaultListenPort {
+		t.Errorf("listen port = %d", again.ListenPort)
+	}
+	if again.LastHost != "" {
+		t.Errorf("last host = %q", again.LastHost)
+	}
+	if again.StartMinimized {
+		t.Error("start minimized changed through the returned copy")
+	}
+	if again.Overrides.MTU == nil || *again.Overrides.MTU != 1400 {
+		t.Errorf("mtu = %v, want 1400", again.Overrides.MTU)
+	}
+	if again.Overrides.AckNoDelay == nil || !*again.Overrides.AckNoDelay {
+		t.Errorf("acknodelay = %v, want true", again.Overrides.AckNoDelay)
+	}
+}
+
+func TestDismissDNSWarningPersists(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	a := newTestApp(t, settingsPath, logPath)
+
+	if a.Status().DNSWarningDismissed {
+		t.Fatal("warning dismissed before DismissDNSWarning")
+	}
+	if err := a.DismissDNSWarning(); err != nil {
+		t.Fatalf("DismissDNSWarning: %v", err)
+	}
+	if !a.GetSettings().DNSWarningDismissed {
+		t.Error("dismissal not reflected in settings")
+	}
+	loaded, err := settings.Load(settingsPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !loaded.DNSWarningDismissed {
+		t.Error("dismissal not persisted")
+	}
+	st := a.Status()
+	if !st.DNSWarningDismissed {
+		t.Error("status does not report the dismissal")
+	}
+	if st.DNSWarning != "" {
+		t.Errorf("warning banner = %q after dismissal", st.DNSWarning)
+	}
+}
+
+func TestLogsAndClearLogs(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	a := newTestApp(t, settingsPath, logPath)
+
+	if entries := a.Logs(0); len(entries) != 0 {
+		t.Errorf("new app has %d log entries", len(entries))
+	}
+	if err := a.SaveSettings(a.GetSettings()); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	entries := a.Logs(0)
+	if len(entries) == 0 {
+		t.Fatal("SaveSettings wrote no log entry")
+	}
+	last := entries[len(entries)-1]
+	if last.Message != "settings saved" {
+		t.Errorf("last log message = %q", last.Message)
+	}
+	if last.ID == 0 {
+		t.Error("log entry has no ID")
+	}
+	if newer := a.Logs(last.ID); len(newer) != 0 {
+		t.Errorf("Logs(%d) = %d entries, want none", last.ID, len(newer))
+	}
+
+	a.ClearLogs()
+	if entries := a.Logs(0); len(entries) != 0 {
+		t.Errorf("ClearLogs left %d entries", len(entries))
+	}
+}
+
+func TestShutdownIsIdempotent(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	a := newTestApp(t, settingsPath, logPath)
+
+	a.Shutdown()
+	a.Shutdown()
+	if err := a.Start(); err == nil {
+		t.Error("Start succeeded after Shutdown")
+	}
+}
+
+func TestStartPauseResumeRebindShutdown(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	port := freeLoopbackPort(t)
+	if port == settings.DefaultListenPort {
+		t.Skip("ephemeral port collided with the default port")
+	}
+	if err := (settings.Settings{ListenPort: port}).Save(settingsPath); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+
+	a, err := New(Options{
+		SettingsPath:      settingsPath,
+		LogPath:           logPath,
+		SkipDNSDiagnostic: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(a.Shutdown)
+
+	if err := a.Start(); err != nil {
+		t.Skipf("released port %d was taken before Start: %v", port, err)
+	}
+	assertWaiting := func(wantPort int) {
+		t.Helper()
+		st := a.Status()
+		if st.State != "Waiting" {
+			t.Errorf("state = %q, want Waiting", st.State)
+		}
+		if st.Listening == "" {
+			t.Fatal("listening address is empty")
+		}
+		_, gotPort, err := net.SplitHostPort(st.Listening)
+		if err != nil {
+			t.Fatalf("listening address %q: %v", st.Listening, err)
+		}
+		if gotPort != strconv.Itoa(wantPort) {
+			t.Errorf("listening port = %s, want %d", gotPort, wantPort)
+		}
+		if st.ListenPort != wantPort {
+			t.Errorf("status listen port = %d, want %d", st.ListenPort, wantPort)
+		}
+	}
+	assertWaiting(port)
+
+	a.Pause()
+	st := a.Status()
+	if st.State != "Paused" {
+		t.Errorf("state after Pause = %q", st.State)
+	}
+	if st.Listening != "" {
+		t.Errorf("listening address after Pause = %q, want empty", st.Listening)
+	}
+
+	if err := a.Resume(); err != nil {
+		t.Skipf("released port %d was taken before Resume: %v", port, err)
+	}
+	assertWaiting(port)
+
+	newPort := freeLoopbackPort(t)
+	if err := a.SetListenPort(newPort); err != nil {
+		t.Skipf("released port %d was taken before SetListenPort: %v", newPort, err)
+	}
+	assertWaiting(newPort)
+	if got := a.GetSettings().ListenPort; got != newPort {
+		t.Errorf("persisted listen port = %d, want %d", got, newPort)
+	}
+
+	a.Shutdown()
+	st = a.Status()
+	if st.State != "Stopped" {
+		t.Errorf("state after Shutdown = %q", st.State)
+	}
+	if st.Listening != "" {
+		t.Errorf("listening address after Shutdown = %q, want empty", st.Listening)
+	}
+	loaded, err := settings.Load(settingsPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.ListenPort != newPort {
+		t.Errorf("persisted listen port after Shutdown = %d, want %d", loaded.ListenPort, newPort)
+	}
+}

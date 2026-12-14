@@ -1,0 +1,176 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func validJSON(extra string) string {
+	body := `{"version":1,"host":"tunnel.example.com","port":8443,"crypt":"aes","key":"0123456789abcdef","datashard":10,"parityshard":3,"nocomp":false,"smuxver":1,"mode":"fast","mtu":1350,"sndwnd":1024,"rcvwnd":1024,"nodelay":0,"interval":30,"resend":2,"nc":1,"acknodelay":false,"dscp":0`
+	if extra != "" {
+		body += "," + extra
+	}
+	return body + "}"
+}
+
+func intp(v int) *int { return &v }
+
+func TestParse(t *testing.T) {
+	c, err := Parse([]byte(validJSON("")))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if c.Host != "tunnel.example.com" || c.Port != 8443 || c.MTU != 1350 {
+		t.Fatalf("unexpected config: %+v", c)
+	}
+	if c.Key != "0123456789abcdef" {
+		t.Fatal("key not preserved")
+	}
+}
+
+func TestParseDefaultsAndPresets(t *testing.T) {
+	body := `{"version":1,"host":"tunnel.example.com","port":8443,"crypt":"AES","key":"0123456789abcdef","mode":"fast3"}`
+	c, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if c.Crypt != "aes" {
+		t.Errorf("crypt = %q", c.Crypt)
+	}
+	if c.NoDelay != 1 || c.Interval != 10 || c.Resend != 2 || c.NC != 1 {
+		t.Errorf("fast3 preset not applied: %+v", c)
+	}
+	if c.MTU != 1350 || c.SndWnd != 1024 || c.RcvWnd != 1024 || c.SmuxVer != 1 {
+		t.Errorf("defaults not applied: %+v", c)
+	}
+}
+
+func TestExplicitValuesBeatPreset(t *testing.T) {
+	body := `{"version":1,"host":"tunnel.example.com","port":8443,"crypt":"aes","key":"0123456789abcdef","mode":"fast3","interval":55,"mtu":1200}`
+	c, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if c.Interval != 55 || c.MTU != 1200 {
+		t.Errorf("explicit values not applied: %+v", c)
+	}
+	if len(c.Warnings) == 0 {
+		t.Error("expected MTU warning")
+	}
+}
+
+func TestOverridesBeatServerAndClamp(t *testing.T) {
+	c, err := ParseWithOverrides([]byte(validJSON("")), Overrides{
+		MTU:      intp(9000),
+		SndWnd:   intp(1),
+		Interval: intp(5),
+		DSCP:     intp(99),
+		NoDelay:  intp(7),
+	})
+	if err != nil {
+		t.Fatalf("ParseWithOverrides: %v", err)
+	}
+	if c.MTU != 1500 || c.SndWnd != 64 || c.Interval != 10 || c.DSCP != 63 || c.NoDelay != 1 {
+		t.Errorf("overrides not clamped: %+v", c)
+	}
+}
+
+func TestOverridesDoNotTouchAuthoritative(t *testing.T) {
+	ov := Overrides{}
+	c, err := ParseWithOverrides([]byte(validJSON("")), ov)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Crypt != "aes" || c.Key == "" || c.Port != 8443 {
+		t.Fatalf("authoritative fields changed: %+v", c)
+	}
+}
+
+func TestParseRejects(t *testing.T) {
+	cases := map[string]string{
+		"unknown field": validJSON(`"target":"evil.example.net"`),
+		"trailing":      validJSON("") + `{}`,
+		"version":       strings.Replace(validJSON(""), `"version":1`, `"version":2`, 1),
+		"missing host":  `{"version":1,"port":8443,"crypt":"aes","key":"0123456789abcdef"}`,
+		"private host":  `{"version":1,"host":"127.0.0.1","port":8443,"crypt":"aes","key":"0123456789abcdef"}`,
+		"port":          `{"version":1,"host":"tunnel.example.com","port":0,"crypt":"aes","key":"0123456789abcdef"}`,
+		"crypt none":    `{"version":1,"host":"tunnel.example.com","port":8443,"crypt":"none","key":"0123456789abcdef"}`,
+		"short key":     `{"version":1,"host":"tunnel.example.com","port":8443,"crypt":"aes","key":"short"}`,
+		"fec one sided": validJSON(`"datashard":0,"parityshard":3`),
+		"fec sum":       validJSON(`"datashard":128,"parityshard":129`),
+		"mode":          validJSON(`"mode":"turbo"`),
+		"mtu low":       validJSON(`"mtu":500`),
+		"interval high": validJSON(`"interval":101`),
+		"dscp":          validJSON(`"dscp":64`),
+		"smuxver":       validJSON(`"smuxver":3`),
+		"float":         validJSON(`"mtu":1350.5`),
+		"wrong type":    validJSON(`"nocomp":"yes"`),
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(body)); err == nil {
+				t.Fatalf("accepted invalid config: %s", body)
+			}
+		})
+	}
+}
+
+func TestMetadataLayersAgree(t *testing.T) {
+	c, err := ParseWithOverrides([]byte(validJSON("")), Overrides{MTU: intp(1300), Interval: intp(45)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := c.Metadata()
+	nested, ok := md["kcp.config"].(map[string]any)
+	if !ok {
+		t.Fatal("kcp.config missing")
+	}
+	checks := []struct {
+		nestedKey string
+		flatKey   string
+		want      any
+	}{
+		{"key", "kcp.key", c.Key},
+		{"crypt", "kcp.crypt", c.Crypt},
+		{"mtu", "kcp.mtu", c.MTU},
+		{"sndwnd", "kcp.sndwnd", c.SndWnd},
+		{"rcvwnd", "kcp.rcvwnd", c.RcvWnd},
+		{"interval", "kcp.interval", c.Interval},
+		{"smuxver", "kcp.smuxver", c.SmuxVer},
+		{"nocomp", "kcp.nocomp", c.NoComp},
+		{"keepalive", "kcp.keepalive", 10},
+		{"smuxbuf", "kcp.smuxbuf", 1 << 20},
+		{"streambuf", "kcp.streambuf", 1 << 19},
+	}
+	for _, ch := range checks {
+		if nested[ch.nestedKey] != ch.want {
+			t.Errorf("nested %s = %v, want %v", ch.nestedKey, nested[ch.nestedKey], ch.want)
+		}
+		if md[ch.flatKey] != ch.want {
+			t.Errorf("flat %s = %v, want %v", ch.flatKey, md[ch.flatKey], ch.want)
+		}
+	}
+	if md["kcp.mode"] != "" || nested["mode"] != "" {
+		t.Error("kcp.mode must be empty so Init does not overwrite tuning")
+	}
+	if nested["sockbuf"] != 1<<20 {
+		t.Error("sockbuf missing from nested config")
+	}
+	for _, k := range []string{"nodelay", "resend", "nc", "acknodelay", "dscp", "datashard", "parityshard"} {
+		if _, ok := nested[k]; !ok {
+			t.Errorf("nested config missing %s", k)
+		}
+	}
+}
+
+func TestFingerprintIncludesKey(t *testing.T) {
+	a, _ := Parse([]byte(validJSON("")))
+	b := a
+	b.Key = "different-key-123"
+	if a.Fingerprint() == b.Fingerprint() {
+		t.Fatal("fingerprint ignored key change")
+	}
+	if RedactedKey(a.Key) == a.Key {
+		t.Fatal("key not redacted")
+	}
+}

@@ -1,0 +1,145 @@
+# mc-gost
+
+mc-gost is a desktop Minecraft Java reverse proxy. It listens on
+`127.0.0.1:25565`, reads the Minecraft handshake to find the requested
+hostname, discovers a small JSON config through DNS TXT + HTTPS, and forwards
+the raw TCP stream through a GOST `forward` connector over KCP. The server-side
+GOST forwarder sends HAProxy PROXY protocol v2 to the real Minecraft server.
+
+The only transport is GOST `forward` over KCP. The client never chooses the
+server-side target. The KCP key is public; it obfuscates traffic and is not
+authentication.
+
+## Requirements
+
+- Linux: GTK4 and WebKitGTK 6.0 at runtime. GTK3 is not supported.
+- Windows: WebView2 runtime (normally preinstalled on Windows 10/11).
+- Clients connect with a DNS A record pointing at `127.0.0.1`.
+
+There is no installer, no auto-start, and no tray icon. Minimizing keeps the
+proxy running; closing the window quits it.
+
+## Build
+
+```bash
+npm --prefix frontend ci
+go run github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0 generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
+npm --prefix frontend run build
+
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -tags purego,production -trimpath -o bin/mc-gost ./cmd/mc-gost
+
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+  go build -tags purego,production -trimpath -ldflags="-H windowsgui" \
+  -o bin/mc-gost.exe ./cmd/mc-gost
+```
+
+The frontend build copies static files and generated bindings into
+`internal/ui/assets`, which is embedded in the executable. `go build` alone
+works after that copy; the Wails CLI is only needed when Go service signatures
+change.
+
+Release targets are Linux amd64/arm64 and Windows amd64/arm64. macOS is not a
+release target. Windows binaries are unsigned for the first release, so
+SmartScreen may warn on first launch; verify the published SHA-256 checksums.
+
+## Run
+
+1. Start mc-gost. It binds `127.0.0.1:25565` and shows "Waiting".
+2. Connect Minecraft to the published subdomain.
+3. The first status ping may show `mc-gost: connecting...` while discovery runs.
+4. Status pings are throttled; login and transfer connections are not.
+
+If the listener port is busy, change it in Settings and save. The app keeps the
+window open and shows the bind error.
+
+## DNS and config contract
+
+```text
+*.mc.example.com.     60 IN A    127.0.0.1
+mc.example.com.       60 IN TXT  "gost=https://config.example.com/mc-gost/config.json;"
+config.example.com.   60 IN A    203.0.113.10   ; must be public
+```
+
+- TXT contains only `gost=https://...;`. It never contains the config or key.
+- The config URL must be HTTPS on port 443, on the same registrable domain as
+  the game hostname. Redirects are allowed up to three hops and revalidated at
+  every hop.
+- The config host and tunnel endpoint must resolve to public addresses. Do not
+  put them under a wildcard A record that points at `127.0.0.1`.
+- Game hosts are A-only. SRV is unsupported for v1.
+
+Example config:
+
+```json
+{
+  "version": 1,
+  "host": "tunnel.example.com",
+  "port": 8443,
+  "crypt": "aes",
+  "key": "shared-kcp-key",
+  "datashard": 10,
+  "parityshard": 3,
+  "nocomp": false,
+  "smuxver": 1,
+  "mode": "fast",
+  "mtu": 1350,
+  "sndwnd": 1024,
+  "rcvwnd": 1024,
+  "nodelay": 0,
+  "interval": 30,
+  "resend": 2,
+  "nc": 1,
+  "acknodelay": false,
+  "dscp": 0
+}
+```
+
+`version`, `host`, `port`, `crypt`, `key`, `datashard`, `parityshard`,
+`nocomp`, `smuxver`, and `mode` are server-authoritative. The UI can override
+only `mtu`, `sndwnd`, `rcvwnd`, `nodelay`, `interval`, `resend`, `nc`,
+`acknodelay`, and `dscp`, and those values are clamped.
+
+## Doctor
+
+```bash
+mc-gost doctor mc.example.com
+```
+
+The doctor checks the hostname, A/AAAA answers, TXT, HTTPS config validation and
+redirects, that the tunnel endpoint resolves to a public address, and whether
+the system resolver returns loopback for well-known test names. Output is
+redacted. Server-side deployment is the operator's responsibility.
+
+On Windows the release binary uses the GUI subsystem. The `doctor` command
+attaches to the launching console automatically; if no console is available,
+use the Doctor panel in the app.
+
+## Security notes
+
+- The config is trusted only because it arrives over verified HTTPS from the
+  same registrable domain as the game hostname.
+- DNS TXT is an unauthenticated pointer, not a trust anchor.
+- All DNS answers for config and tunnel endpoints are filtered at dial time;
+  loopback, private, link-local, CGNAT, multicast, documentation, benchmarking,
+  and reserved addresses are rejected.
+- The tunnel operator can see and modify game traffic. Real client IPs are
+  forwarded with PROXY v2 by design.
+- The server should enforce connection/rate limits and a firewall. A public KCP
+  key does not prevent unauthorized use. KCP over UDP is inherently exposed to
+  DDoS; rate-limit UDP and monitor bandwidth and session counts at the server.
+
+## Tests
+
+```bash
+go test ./internal/... ./e2e/...
+go test -race ./internal/...
+go vet ./...
+```
+
+E2E tests are self-contained: real DNS packets, a TLS config server, a GOST
+`forward` + `kcp` fixture, PROXY v2 assertions, and mock Minecraft clients.
+
+## License
+
+BSD-3-Clause. See `LICENSE`.

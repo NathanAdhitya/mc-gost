@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://localhost:*">
+  <title>mc-gost</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>mc-gost</h1>
+      <p class="muted">Minecraft Java bridge over GOST KCP</p>
+    </div>
+    <span id="state" class="pill">Starting</span>
+  </header>
+
+  <div id="notice" class="banner hidden">
+    <span id="notice-text"></span>
+  </div>
+  <div id="dns-warning" class="banner warn hidden">
+    <span id="dns-warning-text"></span>
+    <button id="dns-dismiss" class="small">Dismiss</button>
+  </div>
+
+  <section class="grid status">
+    <div><label>Listening</label><strong id="listening">—</strong></div>
+    <div><label>Last host</label><strong id="last-host">—</strong></div>
+    <div><label>Tunnel</label><strong id="tunnel">—</strong></div>
+    <div><label>Active</label><strong id="active">0</strong></div>
+    <div><label>Crypt</label><strong id="crypt">—</strong></div>
+    <div><label>Mode</label><strong id="mode">—</strong></div>
+    <div><label>MTU</label><strong id="mtu">—</strong></div>
+    <div><label>Key</label><strong id="key">—</strong></div>
+    <div class="wide"><label>Last error</label><strong id="last-error" class="error">—</strong></div>
+    <div><label>Version</label><strong id="version">—</strong></div>
+  </section>
+
+  <section class="actions">
+    <button id="pause">Pause</button>
+    <button id="resume">Resume</button>
+    <button id="retry">Retry / clear caches</button>
+  </section>
+
+  <section>
+    <h2>Log</h2>
+    <div class="actions">
+      <label class="inline"><input type="checkbox" id="autoscroll" checked> Auto-scroll</label>
+      <select id="level-filter">
+        <option value="all">All levels</option>
+        <option value="info">Info+</option>
+        <option value="warn">Warnings</option>
+        <option value="error">Errors</option>
+      </select>
+      <input id="log-text" placeholder="Filter text" size="16">
+      <button id="copy-log" class="small">Copy</button>
+      <button id="clear-log" class="small">Clear</button>
+    </div>
+    <pre id="log" class="log" aria-live="polite"></pre>
+  </section>
+
+  <section>
+    <h2>Settings</h2>
+    <div class="grid">
+      <div>
+        <label for="port">Listen port</label>
+        <input id="port" type="number" min="1" max="65535">
+      </div>
+      <div>
+        <label class="inline"><input type="checkbox" id="start-minimized"> Start minimized</label>
+      </div>
+    </div>
+    <p class="muted">Overrides are clamped. Server-owned values are read-only.</p>
+    <div class="grid overrides">
+      <div><label for="mtu">MTU <span class="hint">576–1500</span></label><input id="mtu" type="number"></div>
+      <div><label for="sndwnd">Send window <span class="hint">64–2048</span></label><input id="sndwnd" type="number"></div>
+      <div><label for="rcvwnd">Receive window <span class="hint">64–2048</span></label><input id="rcvwnd" type="number"></div>
+      <div><label for="nodelay">No delay <span class="hint">0–1</span></label><input id="nodelay" type="number"></div>
+      <div><label for="interval">Interval ms <span class="hint">10–100</span></label><input id="interval" type="number"></div>
+      <div><label for="resend">Resend <span class="hint">0–2</span></label><input id="resend" type="number"></div>
+      <div><label for="nc">No congestion <span class="hint">0–1</span></label><input id="nc" type="number"></div>
+      <div><label for="dscp">DSCP <span class="hint">0–63</span></label><input id="dscp" type="number"></div>
+      <div><label for="acknodelay">ACK no delay</label>
+        <select id="acknodelay">
+          <option value="">server</option>
+          <option value="true">true</option>
+          <option value="false">false</option>
+        </select>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="preset-default">Preset: default</button>
+      <button id="preset-lossy">Preset: lossy</button>
+      <button id="preset-lowlatency">Preset: low latency</button>
+      <button id="save-settings" class="primary">Save</button>
+    </div>
+    <p id="settings-msg" class="muted"></p>
+  </section>
+
+  <section>
+    <h2>Doctor</h2>
+    <div class="actions">
+      <input id="doctor-domain" placeholder="mc.example.com" size="32">
+      <button id="doctor-run">Run checks</button>
+    </div>
+    <pre id="doctor-out" class="log small-log"></pre>
+  </section>
+
+  <footer>
+    <span id="log-dir" class="muted"></span>
+    <button id="open-log" class="small">Open log folder</button>
+  </footer>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,109 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-build:
+    name: Test and package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Frontend dependencies
+        run: npm ci --prefix frontend
+
+      - name: Generate Wails bindings
+        run: go run github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0 generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
+
+      - name: Build frontend
+        run: npm --prefix frontend run build
+
+      - name: Unit and E2E tests
+        run: go test ./internal/... ./e2e/...
+
+      - name: Race tests
+        run: go test -race ./internal/...
+
+      - name: Vet
+        env:
+          CGO_ENABLED: '0'
+        run: go vet -tags purego,production ./...
+
+      - name: Staticcheck
+        run: CGO_ENABLED=0 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -tags purego,production ./...
+
+      - name: govulncheck
+        run: CGO_ENABLED=0 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags purego,production ./...
+
+      - name: Fuzz smoke
+        run: |
+          go test ./internal/mcproto -run '^$' -fuzz FuzzRead -fuzztime 30s
+          go test ./internal/discovery -run '^$' -fuzz FuzzParseTXT -fuzztime 30s
+          go test ./internal/discovery -run '^$' -fuzz FuzzValidateConfigURL -fuzztime 30s
+          go test ./internal/config -run '^$' -fuzz FuzzParse -fuzztime 30s
+
+      - name: Cross-compile release binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            GOOS=${target%/*}
+            GOARCH=${target#*/}
+            out="dist/mc-gost-${GOOS}-${GOARCH}"
+            ldflags="-s -w -X main.version=${GITHUB_REF_NAME:-dev}"
+            if [ "$GOOS" = "windows" ]; then
+              out="$out.exe"
+              ldflags="$ldflags -H windowsgui"
+            fi
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -tags purego,production -trimpath -ldflags="$ldflags" \
+              -o "$out" ./cmd/mc-gost
+          done
+
+      - name: Package plain binaries
+        run: |
+          set -euo pipefail
+          cd dist
+          cp ../README.md .
+          cp ../LICENSE .
+          tar -czf mc-gost-linux-amd64.tar.gz mc-gost-linux-amd64 README.md LICENSE
+          tar -czf mc-gost-linux-arm64.tar.gz mc-gost-linux-arm64 README.md LICENSE
+          zip -q mc-gost-windows-amd64.zip mc-gost-windows-amd64.exe README.md LICENSE
+          zip -q mc-gost-windows-arm64.zip mc-gost-windows-arm64.exe README.md LICENSE
+          sha256sum mc-gost-linux-amd64.tar.gz mc-gost-linux-arm64.tar.gz \
+            mc-gost-windows-amd64.zip mc-gost-windows-arm64.zip > checksums.txt
+          cat checksums.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mc-gost-release
+          path: dist/mc-gost-*.tar.gz
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mc-gost-release-windows
+          path: dist/mc-gost-*.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mc-gost-checksums
+          path: dist/checksums.txt
+          if-no-files-found: error
