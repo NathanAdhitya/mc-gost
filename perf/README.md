@@ -84,6 +84,9 @@ perf/results/
   logs/                  per-role logs and raw client JSON
 ```
 
+Each grouped bar has its value printed above it; exact medians/p95 and full
+precision remain in `report.md` and `data.json`.
+
 ## Test points
 
 `ping` is the target round-trip latency. Netem applies `ping/2` in each
@@ -128,11 +131,11 @@ sudo modprobe tcp_bbr   # if bbr is missing
 
 ## Loss patterns
 
-`random` is the default constant statistical loss. `bursty` uses netem loss
-correlation so losses cluster into bursts instead of being independent:
+`bursty` is the default: netem loss correlation clusters drops into bursts
+instead of independent losses. Set `random` for constant statistical loss:
 
 ```bash
-PERF_LOSS_MODEL=bursty PERF_LOSS_CORRELATION=75 ./perf/run.sh
+PERF_LOSS_MODEL=bursty PERF_LOSS_CORRELATION=75 ./perf/run.sh   # default
 PERF_LOSS_MODEL=random ./perf/run.sh
 ```
 
@@ -187,6 +190,7 @@ Tune with environment variables:
 PERF_REPS=5 PERF_DURATION=20s PERF_SCENARIOS=S1,S3,S6 ./perf/run.sh
 PERF_TCP_CC=cubic,bbr ./perf/run.sh
 PERF_LOSS_MODEL=bursty PERF_LOSS_CORRELATION=75 ./perf/run.sh
+PERF_LOSS_MODEL=random ./perf/run.sh
 ```
 
 `PERF_PARALLEL=0` (the default) runs all selected scenarios at once;

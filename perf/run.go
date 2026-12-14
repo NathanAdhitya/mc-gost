@@ -117,7 +117,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 	}
 	opts.LossModel = strings.ToLower(strings.TrimSpace(opts.LossModel))
 	if opts.LossModel == "" {
-		opts.LossModel = "random"
+		opts.LossModel = "bursty"
 	}
 	if opts.LossModel != "random" && opts.LossModel != "bursty" {
 		return fmt.Errorf("loss model must be random or bursty, got %q", opts.LossModel)

@@ -26,7 +26,7 @@ services:
       - -tcp-cc
       - ${PERF_TCP_CC:-cubic,bbr}
       - -loss-model
-      - ${PERF_LOSS_MODEL:-random}
+      - ${PERF_LOSS_MODEL:-bursty}
       - -loss-correlation
       - ${PERF_LOSS_CORRELATION:-75}
     environment:

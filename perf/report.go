@@ -317,6 +317,38 @@ func mbps(bytesPerSecond int) float64 {
 	return float64(bytesPerSecond) * 8 / 1_000_000
 }
 
+// barValue keeps bar-top labels short enough to fit above narrow grouped bars.
+// Axis units are shown in the y-axis title and the report table has full values.
+func barValue(v float64, unit string) string {
+	if v == 0 {
+		return "0"
+	}
+	switch unit {
+	case "ms":
+		if v >= 100 {
+			return fmt.Sprintf("%.0f", v)
+		}
+		if v >= 10 {
+			return fmt.Sprintf("%.1f", v)
+		}
+		return fmt.Sprintf("%.2f", v)
+	case "MiB":
+		if v >= 10 {
+			return fmt.Sprintf("%.1f", v)
+		}
+		return fmt.Sprintf("%.2f", v)
+	case "x":
+		return fmt.Sprintf("%.2f", v)
+	case "KiB/s":
+		if v >= 100 {
+			return fmt.Sprintf("%.0f", v)
+		}
+		return fmt.Sprintf("%.1f", v)
+	default:
+		return fmt.Sprintf("%.1f", v)
+	}
+}
+
 func netemState(on bool) string {
 	if on {
 		return "on"
@@ -376,10 +408,8 @@ func writeGroupedBars(path, title, subtitle string, cats, names, subs []string, 
 			x := x0 + (groupW-totalW)/2 + float64(j)*(barW+gap)
 			y := float64(mT+plotH) - h
 			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" fill="%s" rx="2"/>`+"\n", x, y, barW, h, s.color)
-			if v > 0 && barW >= 34 {
-				fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="10" text-anchor="middle" fill="#d1d5db">%s</text>`+"\n",
-					x+barW/2, y-5, html.EscapeString(fmt.Sprintf("%.1f", v)))
-			}
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="9" text-anchor="middle" fill="#e5e7eb">%s</text>`+"\n",
+				x+barW/2, y-4, html.EscapeString(barValue(v, unit)))
 		}
 		label := cat
 		fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="13" font-weight="600" text-anchor="middle" fill="#cbd5e1">%s</text>`+"\n",

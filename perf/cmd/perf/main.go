@@ -67,7 +67,7 @@ func runOrchestrator(ctx context.Context, args []string) error {
 	commit := fs.String("commit", os.Getenv("PERF_COMMIT"), "short commit hash shown in the report")
 	commitTime := fs.String("commit-time", os.Getenv("PERF_COMMIT_TIME"), "commit datetime shown in the report")
 	tcpCCs := fs.String("tcp-cc", envOr("PERF_TCP_CC", "cubic,bbr"), "comma-separated TCP congestion controls for plain mode")
-	lossModel := fs.String("loss-model", envOr("PERF_LOSS_MODEL", "random"), "loss model: random or bursty")
+	lossModel := fs.String("loss-model", envOr("PERF_LOSS_MODEL", "bursty"), "loss model: bursty or random")
 	lossCorrelation := fs.Int("loss-correlation", envInt("PERF_LOSS_CORRELATION", 75), "netem loss correlation for bursty loss, 0-100")
 	if err := fs.Parse(args); err != nil {
 		return err
