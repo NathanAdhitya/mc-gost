@@ -21,3 +21,8 @@ services:
       - ${PERF_DURATION:-10s}
       - -scenarios
       - ${PERF_SCENARIOS:-all}
+      - -parallel
+      - ${PERF_PARALLEL:-0}
+    environment:
+      PERF_COMMIT: ${PERF_COMMIT:-unknown}
+      PERF_COMMIT_TIME: ${PERF_COMMIT_TIME:-unknown}

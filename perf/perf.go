@@ -91,16 +91,17 @@ type Workload struct {
 	ServerBytesSec int
 }
 
-// DefaultWorkload is intentionally modest: it resembles interactive play plus
-// chunk streaming rather than a bandwidth benchmark.
+// DefaultWorkload is a constant 2 Mbps total application load: 0.5 Mbps
+// upstream and 1.5 Mbps downstream. Minecraft chunk loading can burst well
+// above this; 2 Mbps is a deliberately sustained interactive/chunkload mix.
 func DefaultWorkload() Workload {
 	return Workload{
 		Duration:       10 * time.Second,
 		PingInterval:   250 * time.Millisecond,
 		ClientChunk:    1024,
 		ServerChunk:    4096,
-		ClientBytesSec: 64 << 10,
-		ServerBytesSec: 128 << 10,
+		ClientBytesSec: 62_500,  // 500 kbit/s
+		ServerBytesSec: 187_500, // 1.5 Mbit/s
 	}
 }
 

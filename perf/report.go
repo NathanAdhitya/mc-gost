@@ -101,10 +101,15 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# mc-gost synthetic network performance\n\n")
 	fmt.Fprintf(&b, "Generated: %s\n\n", nowUTC())
+	fmt.Fprintf(&b, "Commit: `%s` · %s\n\n", opts.Commit, opts.CommitTime)
 	fmt.Fprintf(&b, "This compares a direct Minecraft-style TCP connection (`plain`) with the real mc-gost proxy and GOST KCP tunnel (`kcp`) under Linux `tc netem` conditions.\n\n")
 	fmt.Fprintf(&b, "- Conditions: delay is split one-way across both veth directions; loss is split as half per direction; jitter is per direction.\n")
-	fmt.Fprintf(&b, "- Workload: %s, keepalive-style application pings every %s, bidirectional synthetic gameplay/chunk traffic (~%d KiB/s client, ~%d KiB/s server).\n",
-		opts.Workload.Duration, opts.Workload.PingInterval, opts.Workload.ClientBytesSec/1024, opts.Workload.ServerBytesSec/1024)
+	fmt.Fprintf(&b, "- Workload: %s, keepalive-style application pings every %s, constant %.2f Mbps total (%.2f Mbps client→server, %.2f Mbps server→client).\n",
+		opts.Workload.Duration, opts.Workload.PingInterval,
+		mbps(opts.Workload.ClientBytesSec+opts.Workload.ServerBytesSec),
+		mbps(opts.Workload.ClientBytesSec), mbps(opts.Workload.ServerBytesSec))
+	fmt.Fprintf(&b, "- Run settings: %d repetitions, parallel %d, KCP `aes` `mode: fast`, FEC %d/%d, `nocomp: true`, MTU 1350, netem %s.\n",
+		opts.Reps, opts.Parallel, opts.FECData, opts.FECParity, netemState(opts.Netem))
 	fmt.Fprintf(&b, "- `wire` is the sum of veth tx bytes, including TCP/UDP/IP, protections, retransmissions, and KCP overhead. `app` is framed payload bytes in both directions at the mock client. `overhead` is wire/app.\n")
 	if !opts.Netem {
 		fmt.Fprintf(&b, "- **Smoke mode:** netem was disabled, so these numbers are functional validation, not WAN measurements.\n")
@@ -153,10 +158,13 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 		}
 	}
 
-	// Bar charts.
-	var cats []string
+	// Bar charts. Category labels are split over two lines so the six
+	// conditions never collide horizontally.
+	meta := chartMetadata(opts)
+	var cats, subs []string
 	for _, c := range opts.Scenarios {
-		cats = append(cats, c.ID+"  "+fmt.Sprintf("%.3g%% / %dms / %dms", c.LossPct, c.RTTMs, c.JitterMs))
+		cats = append(cats, c.ID)
+		subs = append(subs, fmt.Sprintf("%.3g%% / %dms / %dms", c.LossPct, c.RTTMs, c.JitterMs))
 	}
 	medianPlain, medianKCP := seriesFor(opts.Scenarios, stats, func(s *modeStat) float64 { return s.median() })
 	p95Plain, p95KCP := seriesFor(opts.Scenarios, stats, func(s *modeStat) float64 { return s.p95() })
@@ -165,27 +173,27 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 	thrPlain, thrKCP := seriesFor(opts.Scenarios, stats, func(s *modeStat) float64 { return s.throughputKiB() })
 
 	if err := writeGroupedBars(filepath.Join(dir, "rtt-median.svg"),
-		"Median application RTT", "Plain TCP vs GOST KCP", cats, "ms",
+		"Median application RTT", "Plain TCP vs GOST KCP", cats, subs, meta, "ms",
 		chartSeries{"plain", "#60a5fa", medianPlain}, chartSeries{"kcp", "#34d399", medianKCP}); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "rtt-p95.svg"),
-		"p95 application RTT", "Plain TCP vs GOST KCP", cats, "ms",
+		"p95 application RTT", "Plain TCP vs GOST KCP", cats, subs, meta, "ms",
 		chartSeries{"plain", "#60a5fa", p95Plain}, chartSeries{"kcp", "#34d399", p95KCP}); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "traffic-wire.svg"),
-		"WAN wire traffic per run", "Sum of both veth directions", cats, "MiB",
+		"WAN wire traffic per run", "Sum of both veth directions", cats, subs, meta, "MiB",
 		chartSeries{"plain", "#60a5fa", wirePlain}, chartSeries{"kcp", "#34d399", wireKCP}); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "traffic-overhead.svg"),
-		"Wire bytes per application byte", "Lower is better", cats, "x",
+		"Wire bytes per application byte", "Lower is better", cats, subs, meta, "x",
 		chartSeries{"plain", "#60a5fa", overPlain}, chartSeries{"kcp", "#34d399", overKCP}); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "throughput.svg"),
-		"Application throughput", "Bidirectional framed payload", cats, "KiB/s",
+		"Application throughput", "Bidirectional framed payload", cats, subs, meta, "KiB/s",
 		chartSeries{"plain", "#60a5fa", thrPlain}, chartSeries{"kcp", "#34d399", thrKCP}); err != nil {
 		return err
 	}
@@ -200,6 +208,7 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 		if err := writeLines(filepath.Join(dir, "rtt-"+strings.ToLower(c.ID)+".svg"),
 			c.ID+" application RTT over time",
 			fmt.Sprintf("%.3g%% loss / %dms RTT / %dms jitter", c.LossPct, c.RTTMs, c.JitterMs),
+			meta,
 			chartSeries{"plain", "#60a5fa", plain.rtts}, chartSeries{"kcp", "#34d399", kcp.rtts}); err != nil {
 			return err
 		}
@@ -210,7 +219,11 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 func summaryMarkdown(opts RunOptions, stats map[string]map[Mode]*modeStat) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## mc-gost synthetic performance\n\n")
-	fmt.Fprintf(&b, "Workload %s · plain TCP vs GOST KCP · RTT median/p95 · wire traffic includes retransmits and KCP overhead\n\n", opts.Workload.Duration)
+	fmt.Fprintf(&b, "`%s` · %s · %.2f Mbps total (%.2f up / %.2f down) · %s · %d reps · parallel %d\n\n",
+		opts.Commit, opts.CommitTime,
+		mbps(opts.Workload.ClientBytesSec+opts.Workload.ServerBytesSec),
+		mbps(opts.Workload.ClientBytesSec), mbps(opts.Workload.ServerBytesSec),
+		opts.Workload.Duration, opts.Reps, opts.Parallel)
 	fmt.Fprintf(&b, "| Condition | plain median / p95 | KCP median / p95 | plain wire | KCP wire | KCP overhead |\n")
 	fmt.Fprintf(&b, "|---|---:|---:|---:|---:|---:|\n")
 	for _, c := range opts.Scenarios {
@@ -252,16 +265,50 @@ type chartSeries struct {
 	values []float64
 }
 
+type chartMeta struct {
+	commit string
+	run    string
+}
+
+func chartMetadata(opts RunOptions) chartMeta {
+	netem := "off"
+	if opts.Netem {
+		netem = "on"
+	}
+	settings := fmt.Sprintf(
+		"%.2f Mbps (%.2f up / %.2f down) · %s · %d reps · parallel %d · KCP AES fast FEC %d/%d nocomp · MTU 1350 · netem %s",
+		mbps(opts.Workload.ClientBytesSec+opts.Workload.ServerBytesSec),
+		mbps(opts.Workload.ClientBytesSec), mbps(opts.Workload.ServerBytesSec),
+		opts.Workload.Duration, opts.Reps, opts.Parallel,
+		opts.FECData, opts.FECParity, netem,
+	)
+	return chartMeta{
+		commit: fmt.Sprintf("commit %s · %s", opts.Commit, opts.CommitTime),
+		run:    settings,
+	}
+}
+
+func mbps(bytesPerSecond int) float64 {
+	return float64(bytesPerSecond) * 8 / 1_000_000
+}
+
+func netemState(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
+}
+
 const (
 	svgW = 1000
-	svgH = 460
+	svgH = 500
 	mL   = 78
 	mR   = 28
-	mT   = 76
-	mB   = 128
+	mT   = 108
+	mB   = 142
 )
 
-func writeGroupedBars(path, title, subtitle string, cats []string, unit string, series ...chartSeries) error {
+func writeGroupedBars(path, title, subtitle string, cats, subs []string, meta chartMeta, unit string, series ...chartSeries) error {
 	var maxV float64
 	for _, s := range series {
 		for _, v := range s.values {
@@ -277,7 +324,7 @@ func writeGroupedBars(path, title, subtitle string, cats []string, unit string, 
 	plotW := svgW - mL - mR
 	plotH := svgH - mT - mB
 	var b strings.Builder
-	startSVG(&b, title, subtitle)
+	startSVG(&b, title, subtitle, meta)
 	axes(&b, maxV, unit)
 	n := len(cats)
 	if n == 0 {
@@ -302,15 +349,19 @@ func writeGroupedBars(path, title, subtitle string, cats []string, unit string, 
 			}
 		}
 		label := cat
-		fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="12" text-anchor="middle" fill="#9ca3af">%s</text>`+"\n",
+		fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="13" font-weight="600" text-anchor="middle" fill="#cbd5e1">%s</text>`+"\n",
 			x0+groupW/2, float64(mT+plotH+22), html.EscapeString(label))
+		if i < len(subs) {
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="11" text-anchor="middle" fill="#8b93a1">%s</text>`+"\n",
+				x0+groupW/2, float64(mT+plotH+39), html.EscapeString(subs[i]))
+		}
 	}
 	legend(&b, series)
 	endSVG(&b)
 	return writeSVG(path, b.String())
 }
 
-func writeLines(path, title, subtitle string, series ...chartSeries) error {
+func writeLines(path, title, subtitle string, meta chartMeta, series ...chartSeries) error {
 	maxX, maxY := 0, 1.0
 	for _, s := range series {
 		if len(s.values) > maxX {
@@ -326,7 +377,7 @@ func writeLines(path, title, subtitle string, series ...chartSeries) error {
 	plotW := svgW - mL - mR
 	plotH := svgH - mT - mB
 	var b strings.Builder
-	startSVG(&b, title, subtitle)
+	startSVG(&b, title, subtitle, meta)
 	axes(&b, maxY, "ms")
 	if maxX == 0 {
 		fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="16" text-anchor="middle" fill="#9ca3af">no successful RTT samples</text>`+"\n",
@@ -351,19 +402,21 @@ func writeLines(path, title, subtitle string, series ...chartSeries) error {
 				x, float64(mT+plotH+20), label)
 		}
 		fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="12" text-anchor="middle" fill="#6b7280">ping sample</text>`+"\n",
-			float64(mL+plotW/2), float64(svgH-8))
+			float64(mL+plotW/2), float64(mT+plotH+38))
 	}
 	legend(&b, series)
 	endSVG(&b)
 	return writeSVG(path, b.String())
 }
 
-func startSVG(b *strings.Builder, title, subtitle string) {
+func startSVG(b *strings.Builder, title, subtitle string, meta chartMeta) {
 	fmt.Fprintf(b, `<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif">`+"\n",
 		svgW, svgH, svgW, svgH)
 	fmt.Fprintf(b, `<rect width="100%%" height="100%%" fill="#111318"/>`+"\n")
 	fmt.Fprintf(b, `<text x="%d" y="32" font-size="20" font-weight="600" fill="#f3f4f6">%s</text>`+"\n", mL, html.EscapeString(title))
 	fmt.Fprintf(b, `<text x="%d" y="54" font-size="12" fill="#9ca3af">%s</text>`+"\n", mL, html.EscapeString(subtitle))
+	fmt.Fprintf(b, `<text x="%d" y="%d" font-size="11" fill="#9ca3af">%s</text>`+"\n", mL, svgH-28, html.EscapeString(meta.commit))
+	fmt.Fprintf(b, `<text x="%d" y="%d" font-size="11" fill="#6b7280">%s</text>`+"\n", mL, svgH-10, html.EscapeString(meta.run))
 }
 
 func endSVG(b *strings.Builder) {
@@ -392,8 +445,8 @@ func axes(b *strings.Builder, maxV float64, unit string) {
 func legend(b *strings.Builder, series []chartSeries) {
 	x := float64(mL)
 	for _, s := range series {
-		fmt.Fprintf(b, `<rect x="%.1f" y="%d" width="12" height="12" rx="2" fill="%s"/>`+"\n", x, mT-24, s.color)
-		fmt.Fprintf(b, `<text x="%.1f" y="%d" font-size="12" fill="#d1d5db">%s</text>`+"\n", x+18, mT-14, html.EscapeString(s.name))
+		fmt.Fprintf(b, `<rect x="%.1f" y="74" width="12" height="12" rx="2" fill="%s"/>`+"\n", x, s.color)
+		fmt.Fprintf(b, `<text x="%.1f" y="85" font-size="12" fill="#d1d5db">%s</text>`+"\n", x+18, html.EscapeString(s.name))
 		x += 90
 	}
 }

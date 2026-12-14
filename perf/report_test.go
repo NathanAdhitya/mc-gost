@@ -48,10 +48,13 @@ func TestWriteReport(t *testing.T) {
 		}
 	}
 	opts := RunOptions{
-		Scenarios: conds,
-		Workload:  DefaultWorkload(),
-		FECData:   10,
-		FECParity: 3,
+		Scenarios:  conds,
+		Workload:   DefaultWorkload(),
+		FECData:    10,
+		FECParity:  3,
+		Parallel:   2,
+		Commit:     "abc1234",
+		CommitTime: "2026-12-14 12:00 UTC",
 	}
 	if err := writeReport(dir, results, opts); err != nil {
 		t.Fatalf("writeReport: %v", err)
@@ -67,6 +70,9 @@ func TestWriteReport(t *testing.T) {
 		}
 		if strings.HasSuffix(name, ".svg") && !strings.Contains(string(body), "<svg") {
 			t.Fatalf("%s is not SVG", name)
+		}
+		if strings.HasSuffix(name, ".svg") && !strings.Contains(string(body), "abc1234") {
+			t.Fatalf("%s does not contain commit metadata", name)
 		}
 	}
 	report, err := os.ReadFile(filepath.Join(dir, "report.md"))

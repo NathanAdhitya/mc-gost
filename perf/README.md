@@ -39,6 +39,14 @@ Quick smoke run:
 PERF_REPS=1 PERF_DURATION=3s PERF_SCENARIOS=S1 ./perf/run.sh
 ```
 
+Serial, lowest-noise run:
+
+```bash
+PERF_PARALLEL=1 ./perf/run.sh
+```
+
+`PERF_PARALLEL` defaults to 0 (all selected scenarios at once).
+
 For a local functional check without Podman or root (no netem, loopback only):
 
 ```bash
@@ -118,11 +126,19 @@ header before reading Minecraft frames.
 - Keepalive-style ping/pong every 250 ms. RTT is measured at the client around
   the full application round trip, which is the closest synthetic analogue to
   the latency number a Minecraft client shows.
-- Bidirectional framed traffic: roughly 64 KiB/s client and 128 KiB/s server
-  (defaults), capped rather than blasted so latency and loss dominate. Data
-  payloads are pseudo-random so KCP stream compression cannot game the traffic
-  comparison.
+- Bidirectional framed traffic at a constant **2 Mbps total**: 0.5 Mbps
+  client→server and 1.5 Mbps server→client. Minecraft chunk loading can burst
+  well above this (up to ~5 Mbps for one client); 2 Mbps is a sustained
+  interactive/chunkload load. Data payloads are pseudo-random so KCP stream
+  compression cannot game the traffic comparison.
 - Default duration 10 s; three repetitions per condition and mode.
+- Scenarios run in parallel by default: one isolated network-namespace pair per
+  worker. Use `-parallel 1` for the lowest-noise release numbers. The report
+  records the actual parallelism.
+
+Every SVG chart and the Markdown report includes the short commit hash, commit
+datetime, workload rates, duration, repetitions, parallelism, FEC, nocomp, MTU,
+and whether netem was active.
 
 Tune with environment variables:
 

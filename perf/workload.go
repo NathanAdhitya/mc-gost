@@ -126,6 +126,11 @@ func serveConn(ctx context.Context, conn net.Conn, w Workload) error {
 	}
 
 	stop := make(chan struct{})
+	var stopOnce sync.Once
+	stopData := func() { stopOnce.Do(func() { close(stop) }) }
+	defer stopData()
+	timer := time.AfterFunc(w.Duration, stopData)
+	defer timer.Stop()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -133,7 +138,7 @@ func serveConn(ctx context.Context, conn net.Conn, w Workload) error {
 		_ = sendData(stop, w.ServerChunk, w.ServerBytesSec, write)
 	}()
 	defer func() {
-		close(stop)
+		stopData()
 		wg.Wait()
 	}()
 
@@ -307,8 +312,8 @@ func sendData(stop <-chan struct{}, chunk, rate int, write func([]byte) error) e
 	}
 	tick := 20 * time.Millisecond
 	perTick := int(float64(rate) * tick.Seconds())
-	if perTick < chunk {
-		perTick = chunk
+	if perTick < 1 {
+		perTick = 1
 	}
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()

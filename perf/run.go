@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,18 +25,22 @@ const (
 
 // RunOptions controls the orchestrator.
 type RunOptions struct {
-	OutDir    string
-	Reps      int
-	Netem     bool
-	Scenarios []Condition
-	Workload  Workload
-	Key       string
-	FECData   int
-	FECParity int
+	OutDir     string
+	Reps       int
+	Parallel   int
+	Netem      bool
+	Scenarios  []Condition
+	Workload   Workload
+	Key        string
+	FECData    int
+	FECParity  int
+	Commit     string
+	CommitTime string
 }
 
 // Run executes the plain and KCP workloads for every condition and writes the
-// report, JSON data, and SVG charts.
+// report, JSON data, and SVG charts. Conditions run in parallel, one isolated
+// namespace pair per worker.
 func Run(ctx context.Context, opts RunOptions) error {
 	if opts.OutDir == "" {
 		opts.OutDir = "perf-results"
@@ -58,36 +63,128 @@ func Run(ctx context.Context, opts RunOptions) error {
 	if opts.FECData == 0 && opts.FECParity == 0 {
 		opts.FECData, opts.FECParity = 10, 3
 	}
+	if opts.Commit == "" || opts.CommitTime == "" {
+		commit, when := gitMetadata()
+		if opts.Commit == "" {
+			opts.Commit = commit
+		}
+		if opts.CommitTime == "" {
+			opts.CommitTime = when
+		}
+	}
+	if opts.Commit == "" {
+		opts.Commit = "unknown"
+	}
+	opts.CommitTime = formatCommitTime(opts.CommitTime)
+	if opts.Parallel <= 0 {
+		opts.Parallel = len(opts.Scenarios)
+	}
+	if !opts.Netem {
+		opts.Parallel = 1
+	}
+	if opts.Parallel > len(opts.Scenarios) {
+		opts.Parallel = len(opts.Scenarios)
+	}
+	if opts.Parallel < 1 {
+		opts.Parallel = 1
+	}
 	if err := os.MkdirAll(filepath.Join(opts.OutDir, "logs"), 0o755); err != nil {
 		return err
 	}
 
-	env, err := setupEnv(ctx, opts)
-	if err != nil {
-		return err
-	}
-	defer env.close()
-
-	var results []RunResult
-	for _, c := range opts.Scenarios {
-		if err := env.apply(c); err != nil {
+	envs := make([]*netEnv, 0, opts.Parallel)
+	for i := 0; i < opts.Parallel; i++ {
+		env, err := setupEnv(ctx, opts, i)
+		if err != nil {
+			for _, e := range envs {
+				e.close()
+			}
 			return err
 		}
-		for rep := 1; rep <= opts.Reps; rep++ {
-			for _, mode := range []Mode{ModePlain, ModeKCP} {
-				if ctx.Err() != nil {
-					return ctx.Err()
+		envs = append(envs, env)
+	}
+	defer func() {
+		for _, e := range envs {
+			e.close()
+		}
+	}()
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan Condition)
+	var mu sync.Mutex
+	var results []RunResult
+	var workerErr error
+	var wg sync.WaitGroup
+	for _, env := range envs {
+		wg.Add(1)
+		go func(env *netEnv) {
+			defer wg.Done()
+			for c := range jobs {
+				if runCtx.Err() != nil {
+					return
 				}
-				res := runOne(ctx, env, opts, c, mode, rep)
-				results = append(results, res)
-				if err := writeResults(opts.OutDir, results); err != nil {
-					return err
+				if err := env.apply(c); err != nil {
+					mu.Lock()
+					if workerErr == nil {
+						workerErr = err
+					}
+					mu.Unlock()
+					cancel()
+					return
 				}
-				fmt.Printf("%s %-5s rep=%d rtts=%d missed=%d wire=%d err=%q\n",
-					c.ID, mode, rep, len(res.RTTsMs), res.MissedPings, res.WireBytes, res.Error)
+				for rep := 1; rep <= opts.Reps; rep++ {
+					for _, mode := range []Mode{ModePlain, ModeKCP} {
+						if runCtx.Err() != nil {
+							return
+						}
+						res := runOne(runCtx, env, opts, c, mode, rep)
+						mu.Lock()
+						results = append(results, res)
+						if err := writeResults(opts.OutDir, results); err != nil && workerErr == nil {
+							workerErr = err
+							cancel()
+						}
+						fmt.Printf("%s %-5s rep=%d rtts=%d missed=%d wire=%d err=%q\n",
+							c.ID, mode, rep, len(res.RTTsMs), res.MissedPings, res.WireBytes, res.Error)
+						mu.Unlock()
+					}
+				}
 			}
+		}(env)
+	}
+sendLoop:
+	for _, c := range opts.Scenarios {
+		select {
+		case jobs <- c:
+		case <-runCtx.Done():
+			break sendLoop
 		}
 	}
+	close(jobs)
+	wg.Wait()
+	if workerErr != nil {
+		return workerErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	order := make(map[string]int, len(opts.Scenarios))
+	for i, c := range opts.Scenarios {
+		order[c.ID] = i
+	}
+	modeOrder := map[string]int{string(ModePlain): 0, string(ModeKCP): 1}
+	sort.Slice(results, func(i, j int) bool {
+		if order[results[i].Condition] != order[results[j].Condition] {
+			return order[results[i].Condition] < order[results[j].Condition]
+		}
+		if results[i].Repetition != results[j].Repetition {
+			return results[i].Repetition < results[j].Repetition
+		}
+		return modeOrder[results[i].Mode] < modeOrder[results[j].Mode]
+	})
+
 	if err := writeResults(opts.OutDir, results); err != nil {
 		return err
 	}
@@ -141,6 +238,7 @@ func runOne(ctx context.Context, env *netEnv, opts RunOptions, c Condition, mode
 			"-listen", serverListen,
 			"-ready", readyServer,
 			"-proxy-v2=" + strconv.FormatBool(mode == ModeKCP),
+			"-duration", opts.Workload.Duration.String(),
 		},
 		logPath, readyServer)
 	if err != nil {
@@ -326,17 +424,18 @@ type netEnv struct {
 	exePath  string
 }
 
-func setupEnv(ctx context.Context, opts RunOptions) (*netEnv, error) {
+func setupEnv(ctx context.Context, opts RunOptions, id int) (*netEnv, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
+	suffix := strconv.Itoa(id)
 	e := &netEnv{
 		netem:   opts.Netem,
-		nsA:     "mcgost-perf-a",
-		nsB:     "mcgost-perf-b",
-		vethA:   "mgva",
-		vethB:   "mgvb",
+		nsA:     "mcgost-pa-" + suffix,
+		nsB:     "mcgost-pb-" + suffix,
+		vethA:   "mgva" + suffix,
+		vethB:   "mgvb" + suffix,
 		ipA:     clientIP,
 		ipB:     serverIP,
 		exePath: exe,
@@ -357,6 +456,10 @@ func setupEnv(ctx context.Context, opts RunOptions) (*netEnv, error) {
 	if _, err := exec.LookPath("nsenter"); err != nil {
 		return nil, err
 	}
+	// Remove stale namespaces from a previous interrupted run. Errors mean
+	// they were not present.
+	_ = e.exec(ctx, "ip", "netns", "del", e.nsA)
+	_ = e.exec(ctx, "ip", "netns", "del", e.nsB)
 	if err := e.exec(ctx, "ip", "netns", "add", e.nsA); err != nil {
 		return nil, err
 	}

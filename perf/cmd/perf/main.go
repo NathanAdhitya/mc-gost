@@ -63,6 +63,9 @@ func runOrchestrator(ctx context.Context, args []string) error {
 	key := fs.String("key", "", "KCP key (default built-in perf key)")
 	fecData := fs.Int("fec-data", 10, "KCP data shards")
 	fecParity := fs.Int("fec-parity", 3, "KCP parity shards")
+	parallel := fs.Int("parallel", 0, "parallel scenario workers (0 = all scenarios, 1 = serial)")
+	commit := fs.String("commit", os.Getenv("PERF_COMMIT"), "short commit hash shown in the report")
+	commitTime := fs.String("commit-time", os.Getenv("PERF_COMMIT_TIME"), "commit datetime shown in the report")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -73,14 +76,17 @@ func runOrchestrator(ctx context.Context, args []string) error {
 	w := perf.DefaultWorkload()
 	w.Duration = *duration
 	return perf.Run(ctx, perf.RunOptions{
-		OutDir:    *out,
-		Reps:      *reps,
-		Netem:     *netem,
-		Scenarios: conds,
-		Workload:  w,
-		Key:       *key,
-		FECData:   *fecData,
-		FECParity: *fecParity,
+		OutDir:     *out,
+		Reps:       *reps,
+		Parallel:   *parallel,
+		Netem:      *netem,
+		Scenarios:  conds,
+		Workload:   w,
+		Key:        *key,
+		FECData:    *fecData,
+		FECParity:  *fecParity,
+		Commit:     *commit,
+		CommitTime: *commitTime,
 	})
 }
 
@@ -119,14 +125,17 @@ func runServer(ctx context.Context, args []string) error {
 	listen := fs.String("listen", "127.0.0.1:25565", "listen address")
 	ready := fs.String("ready", "", "ready file path")
 	proxyV2 := fs.Bool("proxy-v2", false, "consume a PROXY v2 header first")
+	duration := fs.Duration("duration", 10*time.Second, "how long to send downstream data")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	w := perf.DefaultWorkload()
+	w.Duration = *duration
 	return perf.RunServer(ctx, perf.ServerOptions{
 		Listen:   *listen,
 		Ready:    *ready,
 		ProxyV2:  *proxyV2,
-		Workload: perf.DefaultWorkload(),
+		Workload: w,
 	})
 }
 
