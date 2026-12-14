@@ -66,6 +66,9 @@ func runOrchestrator(ctx context.Context, args []string) error {
 	parallel := fs.Int("parallel", 0, "parallel scenario workers (0 = all scenarios, 1 = serial)")
 	commit := fs.String("commit", os.Getenv("PERF_COMMIT"), "short commit hash shown in the report")
 	commitTime := fs.String("commit-time", os.Getenv("PERF_COMMIT_TIME"), "commit datetime shown in the report")
+	tcpCCs := fs.String("tcp-cc", envOr("PERF_TCP_CC", "cubic,bbr"), "comma-separated TCP congestion controls for plain mode")
+	lossModel := fs.String("loss-model", envOr("PERF_LOSS_MODEL", "random"), "loss model: random or bursty")
+	lossCorrelation := fs.Int("loss-correlation", envInt("PERF_LOSS_CORRELATION", 75), "netem loss correlation for bursty loss, 0-100")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -76,18 +79,38 @@ func runOrchestrator(ctx context.Context, args []string) error {
 	w := perf.DefaultWorkload()
 	w.Duration = *duration
 	return perf.Run(ctx, perf.RunOptions{
-		OutDir:     *out,
-		Reps:       *reps,
-		Parallel:   *parallel,
-		Netem:      *netem,
-		Scenarios:  conds,
-		Workload:   w,
-		Key:        *key,
-		FECData:    *fecData,
-		FECParity:  *fecParity,
-		Commit:     *commit,
-		CommitTime: *commitTime,
+		OutDir:          *out,
+		Reps:            *reps,
+		Parallel:        *parallel,
+		Netem:           *netem,
+		Scenarios:       conds,
+		Workload:        w,
+		Key:             *key,
+		FECData:         *fecData,
+		FECParity:       *fecParity,
+		Commit:          *commit,
+		CommitTime:      *commitTime,
+		TCPCCs:          []string{*tcpCCs},
+		LossModel:       *lossModel,
+		LossCorrelation: *lossCorrelation,
 	})
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	if v := os.Getenv(key); v != "" {
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil {
+			return n
+		}
+	}
+	return fallback
 }
 
 func runClient(ctx context.Context, args []string) error {
@@ -98,6 +121,7 @@ func runClient(ctx context.Context, args []string) error {
 	mode := fs.String("mode", "plain", "plain or kcp")
 	rep := fs.Int("rep", 0, "repetition")
 	duration := fs.Duration("duration", 10*time.Second, "workload duration")
+	tcpCC := fs.String("tcp-cc", "", "Linux TCP congestion control for the plain path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -109,6 +133,7 @@ func runClient(ctx context.Context, args []string) error {
 		Condition:  *condition,
 		Mode:       *mode,
 		Repetition: *rep,
+		TCPCC:      *tcpCC,
 		Workload:   w,
 	})
 	if err != nil {
@@ -126,6 +151,7 @@ func runServer(ctx context.Context, args []string) error {
 	ready := fs.String("ready", "", "ready file path")
 	proxyV2 := fs.Bool("proxy-v2", false, "consume a PROXY v2 header first")
 	duration := fs.Duration("duration", 10*time.Second, "how long to send downstream data")
+	tcpCC := fs.String("tcp-cc", "", "Linux TCP congestion control for the plain path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -135,6 +161,7 @@ func runServer(ctx context.Context, args []string) error {
 		Listen:   *listen,
 		Ready:    *ready,
 		ProxyV2:  *proxyV2,
+		TCPCC:    *tcpCC,
 		Workload: w,
 	})
 }

@@ -25,17 +25,47 @@ const (
 
 // RunOptions controls the orchestrator.
 type RunOptions struct {
-	OutDir     string
-	Reps       int
-	Parallel   int
-	Netem      bool
-	Scenarios  []Condition
-	Workload   Workload
-	Key        string
-	FECData    int
-	FECParity  int
-	Commit     string
-	CommitTime string
+	OutDir          string
+	Reps            int
+	Parallel        int
+	Netem           bool
+	Scenarios       []Condition
+	Workload        Workload
+	Key             string
+	FECData         int
+	FECParity       int
+	Commit          string
+	CommitTime      string
+	TCPCCs          []string
+	LossModel       string
+	LossCorrelation int
+}
+
+func normalizeTCPCCs(in []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, raw := range in {
+		for _, part := range strings.Split(raw, ",") {
+			cc := strings.ToLower(strings.TrimSpace(part))
+			if cc == "" || seen[cc] {
+				continue
+			}
+			seen[cc] = true
+			out = append(out, cc)
+		}
+	}
+	if len(out) == 0 {
+		return append([]string(nil), DefaultTCPCCs...)
+	}
+	return out
+}
+
+func modesFor(opts RunOptions) []Mode {
+	modes := make([]Mode, 0, len(opts.TCPCCs)+1)
+	for _, cc := range opts.TCPCCs {
+		modes = append(modes, PlainMode(cc))
+	}
+	return append(modes, ModeKCP)
 }
 
 // Run executes the plain and KCP workloads for every condition and writes the
@@ -76,6 +106,28 @@ func Run(ctx context.Context, opts RunOptions) error {
 		opts.Commit = "unknown"
 	}
 	opts.CommitTime = formatCommitTime(opts.CommitTime)
+	if len(opts.TCPCCs) == 0 {
+		opts.TCPCCs = append([]string(nil), DefaultTCPCCs...)
+	}
+	opts.TCPCCs = normalizeTCPCCs(opts.TCPCCs)
+	for _, cc := range opts.TCPCCs {
+		if err := validateTCPCC(cc); err != nil {
+			return err
+		}
+	}
+	opts.LossModel = strings.ToLower(strings.TrimSpace(opts.LossModel))
+	if opts.LossModel == "" {
+		opts.LossModel = "random"
+	}
+	if opts.LossModel != "random" && opts.LossModel != "bursty" {
+		return fmt.Errorf("loss model must be random or bursty, got %q", opts.LossModel)
+	}
+	if opts.LossCorrelation <= 0 {
+		opts.LossCorrelation = 75
+	}
+	if opts.LossCorrelation > 100 {
+		return fmt.Errorf("loss correlation must be 0-100, got %d", opts.LossCorrelation)
+	}
 	if opts.Parallel <= 0 {
 		opts.Parallel = len(opts.Scenarios)
 	}
@@ -111,6 +163,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	modes := modesFor(opts)
 	jobs := make(chan Condition)
 	var mu sync.Mutex
 	var results []RunResult
@@ -134,7 +187,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 					return
 				}
 				for rep := 1; rep <= opts.Reps; rep++ {
-					for _, mode := range []Mode{ModePlain, ModeKCP} {
+					for _, mode := range modes {
 						if runCtx.Err() != nil {
 							return
 						}
@@ -174,7 +227,10 @@ sendLoop:
 	for i, c := range opts.Scenarios {
 		order[c.ID] = i
 	}
-	modeOrder := map[string]int{string(ModePlain): 0, string(ModeKCP): 1}
+	modeOrder := make(map[string]int, len(modes))
+	for i, m := range modes {
+		modeOrder[string(m)] = i
+	}
 	sort.Slice(results, func(i, j int) bool {
 		if order[results[i].Condition] != order[results[j].Condition] {
 			return order[results[i].Condition] < order[results[j].Condition]
@@ -225,6 +281,24 @@ func runOne(ctx context.Context, env *netEnv, opts RunOptions, c Condition, mode
 		serverListen = netJoin("127.0.0.1", upstreamPort)
 		clientAddr = netJoin("127.0.0.1", plainPort)
 	}
+	serverArgs := []string{
+		"-listen", serverListen,
+		"-ready", readyServer,
+		"-proxy-v2=" + strconv.FormatBool(mode == ModeKCP),
+		"-duration", opts.Workload.Duration.String(),
+	}
+	clientArgs := []string{
+		"-addr", clientAddr,
+		"-out", resultPath,
+		"-condition", c.ID,
+		"-mode", string(mode),
+		"-rep", strconv.Itoa(rep),
+		"-duration", opts.Workload.Duration.String(),
+	}
+	if mode != ModeKCP {
+		serverArgs = append(serverArgs, "-tcp-cc", mode.TCPCC())
+		clientArgs = append(clientArgs, "-tcp-cc", mode.TCPCC())
+	}
 
 	var children []*child
 	defer func() {
@@ -233,14 +307,7 @@ func runOne(ctx context.Context, env *netEnv, opts RunOptions, c Condition, mode
 		}
 	}()
 
-	server, err := startChild(ctx, env, env.nsB, "server",
-		[]string{
-			"-listen", serverListen,
-			"-ready", readyServer,
-			"-proxy-v2=" + strconv.FormatBool(mode == ModeKCP),
-			"-duration", opts.Workload.Duration.String(),
-		},
-		logPath, readyServer)
+	server, err := startChild(ctx, env, env.nsB, "server", serverArgs, logPath, readyServer)
 	if err != nil {
 		res.Error = err.Error()
 		return res
@@ -289,14 +356,7 @@ func runOne(ctx context.Context, env *netEnv, opts RunOptions, c Condition, mode
 	defer cancel()
 	clientLog := filepath.Join(opts.OutDir, "logs", prefix+"-client.log")
 	_ = os.Remove(clientLog)
-	client := env.command(clientCtx, env.nsA, "client",
-		"-addr", clientAddr,
-		"-out", resultPath,
-		"-condition", c.ID,
-		"-mode", string(mode),
-		"-rep", strconv.Itoa(rep),
-		"-duration", opts.Workload.Duration.String(),
-	)
+	client := env.command(clientCtx, env.nsA, "client", clientArgs...)
 	client.Stdout = mustLog(clientLog)
 	client.Stderr = client.Stdout
 	err = client.Run()
@@ -416,12 +476,14 @@ func mustLog(path string) *os.File {
 // namespaces connected by a veth pair. Without it, everything runs on loopback
 // for a local functional smoke test.
 type netEnv struct {
-	netem    bool
-	nsA, nsB string
-	vethA    string
-	vethB    string
-	ipA, ipB string
-	exePath  string
+	netem     bool
+	nsA, nsB  string
+	vethA     string
+	vethB     string
+	ipA, ipB  string
+	exePath   string
+	lossModel string
+	lossCorr  int
 }
 
 func setupEnv(ctx context.Context, opts RunOptions, id int) (*netEnv, error) {
@@ -431,14 +493,16 @@ func setupEnv(ctx context.Context, opts RunOptions, id int) (*netEnv, error) {
 	}
 	suffix := strconv.Itoa(id)
 	e := &netEnv{
-		netem:   opts.Netem,
-		nsA:     "mcgost-pa-" + suffix,
-		nsB:     "mcgost-pb-" + suffix,
-		vethA:   "mgva" + suffix,
-		vethB:   "mgvb" + suffix,
-		ipA:     clientIP,
-		ipB:     serverIP,
-		exePath: exe,
+		netem:     opts.Netem,
+		nsA:       "mcgost-pa-" + suffix,
+		nsB:       "mcgost-pb-" + suffix,
+		vethA:     "mgva" + suffix,
+		vethB:     "mgvb" + suffix,
+		ipA:       clientIP,
+		ipB:       serverIP,
+		exePath:   exe,
+		lossModel: opts.LossModel,
+		lossCorr:  opts.LossCorrelation,
 	}
 	if !opts.Netem {
 		e.nsA, e.nsB = "", ""
@@ -556,7 +620,11 @@ func (e *netEnv) apply(c Condition) error {
 			}
 		}
 		if loss > 0 {
-			args = append(args, "loss", fmt.Sprintf("%.4f%%", loss))
+			if e.lossModel == "bursty" {
+				args = append(args, "loss", "random", fmt.Sprintf("%.4f%%", loss), fmt.Sprintf("%d%%", e.lossCorr))
+			} else {
+				args = append(args, "loss", fmt.Sprintf("%.4f%%", loss))
+			}
 		}
 		if err := e.nsExec(ctx, side.ns, "tc", args...); err != nil {
 			return err

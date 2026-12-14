@@ -28,6 +28,7 @@ type ServerOptions struct {
 	Listen   string
 	Ready    string
 	ProxyV2  bool
+	TCPCC    string
 	Workload Workload
 }
 
@@ -38,6 +39,7 @@ type ClientOptions struct {
 	Condition  string
 	Mode       string
 	Repetition int
+	TCPCC      string
 	Workload   Workload
 }
 
@@ -70,6 +72,9 @@ func RunServer(ctx context.Context, opts ServerOptions) error {
 	}
 	defer conn.Close()
 	setNoDelay(conn)
+	if err := setTCPCC(conn, opts.TCPCC); err != nil {
+		return fmt.Errorf("perf server TCP congestion control: %w", err)
+	}
 	if opts.ProxyV2 {
 		if err := consumeProxyV2(conn); err != nil {
 			return fmt.Errorf("perf server PROXY v2: %w", err)
@@ -104,6 +109,9 @@ func RunClient(ctx context.Context, opts ClientOptions) (ClientResult, error) {
 	}
 	defer conn.Close()
 	setNoDelay(conn)
+	if err := setTCPCC(conn, opts.TCPCC); err != nil {
+		return ClientResult{}, fmt.Errorf("perf client TCP congestion control: %w", err)
+	}
 
 	res := runClientConn(ctx, conn, opts.Workload)
 	res.Condition = opts.Condition

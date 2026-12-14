@@ -30,7 +30,8 @@ directory. Run it only against trusted repository code.
 ./perf/run.sh
 ```
 
-This builds the image and runs all six conditions, three repetitions each. The
+This builds the image and runs all current conditions, three repetitions each.
+The
 results are written to `perf/results/`.
 
 Quick smoke run:
@@ -90,15 +91,54 @@ direction. Loss is split as half per direction. Jitter is applied per direction.
 
 | ID | Loss | Ping | Jitter | Label |
 |---|---:|---:|---:|---|
-| S1 | 0% | 20 ms | 0 ms | inter-city |
-| S2 | 0.1% | 20 ms | 2 ms | inter-city lossy |
-| S3 | 0.5% | 60 ms | 10 ms | same country |
-| S4 | 1% | 60 ms | 20 ms | same country lossy |
-| S5 | 1% | 250 ms | 20 ms | Australia |
-| S6 | 5% | 300 ms | 50 ms | Australia mobile |
+| S1 | 0% | 30 ms | 0 ms | ideal |
+| S2 | 1% | 30 ms | 5 ms | minor loss |
+| S3 | 0% | 60 ms | 10 ms | same country |
+| S4 | 2% | 60 ms | 30 ms | same country minor loss |
+| S5 | 8% | 60 ms | 30 ms | same country lossy |
+| S6 | 3% | 150 ms | 50 ms | you're on a plane (air to ground) |
+| S7 | 8% | 250 ms | 30 ms | down under simulator |
+| S8 | 10% | 300 ms | 100 ms | someone is chopping down the cell tower |
 
 The `Label` strings, IDs, loss, ping, and jitter live in `perf.go`
 (`Conditions`) and are shown in charts and reports.
+
+## TCP congestion control
+
+The plain path runs twice by default:
+
+- **Cubic TCP**
+- **BBR TCP**
+- **GOST KCP** — included as the transport comparison; KCP is UDP, so TCP
+  congestion control does not apply to it.
+
+Select algorithms with:
+
+```bash
+PERF_TCP_CC=cubic,bbr ./perf/run.sh   # default
+PERF_TCP_CC=cubic ./perf/run.sh      # one plain series
+```
+
+BBR must be available in the kernel:
+
+```bash
+cat /proc/sys/net/ipv4/tcp_available_congestion_control
+sudo modprobe tcp_bbr   # if bbr is missing
+```
+
+## Loss patterns
+
+`random` is the default constant statistical loss. `bursty` uses netem loss
+correlation so losses cluster into bursts instead of being independent:
+
+```bash
+PERF_LOSS_MODEL=bursty PERF_LOSS_CORRELATION=75 ./perf/run.sh
+PERF_LOSS_MODEL=random ./perf/run.sh
+```
+
+The configured loss percentage is still split per direction, and the
+correlation is applied per direction. The model and correlation are recorded in
+every chart and report.
 
 ## Topology
 
@@ -138,14 +178,19 @@ header before reading Minecraft frames.
   records the actual parallelism.
 
 Every SVG chart and the Markdown report includes the short commit hash, commit
-datetime, workload rates, duration, repetitions, parallelism, FEC, nocomp, MTU,
-and whether netem was active.
+datetime, workload rates, duration, repetitions, parallelism, TCP algorithms,
+loss model/correlation, FEC, nocomp, MTU, and whether netem was active.
 
 Tune with environment variables:
 
 ```bash
 PERF_REPS=5 PERF_DURATION=20s PERF_SCENARIOS=S1,S3,S6 ./perf/run.sh
+PERF_TCP_CC=cubic,bbr ./perf/run.sh
+PERF_LOSS_MODEL=bursty PERF_LOSS_CORRELATION=75 ./perf/run.sh
 ```
+
+`PERF_PARALLEL=0` (the default) runs all selected scenarios at once;
+`PERF_PARALLEL=1` is serial.
 
 For custom KCP/FEC flags, run the container directly:
 

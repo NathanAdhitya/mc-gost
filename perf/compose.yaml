@@ -23,6 +23,12 @@ services:
       - ${PERF_SCENARIOS:-all}
       - -parallel
       - ${PERF_PARALLEL:-0}
+      - -tcp-cc
+      - ${PERF_TCP_CC:-cubic,bbr}
+      - -loss-model
+      - ${PERF_LOSS_MODEL:-random}
+      - -loss-correlation
+      - ${PERF_LOSS_CORRELATION:-75}
     environment:
       PERF_COMMIT: ${PERF_COMMIT:-unknown}
       PERF_COMMIT_TIME: ${PERF_COMMIT_TIME:-unknown}

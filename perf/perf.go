@@ -8,18 +8,41 @@ package perf
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"mc-gost/internal/config"
 )
 
-// Mode is one side of the comparison.
+// Mode is one side of the comparison. Plain modes embed the Linux TCP
+// congestion-control algorithm; KCP is UDP and is unaffected by it.
 type Mode string
 
 const (
-	ModePlain Mode = "plain"
-	ModeKCP   Mode = "kcp"
+	ModeKCP Mode = "kcp"
 )
+
+// PlainMode returns the plain-TCP mode for a congestion-control algorithm.
+func PlainMode(cc string) Mode { return Mode("plain-" + cc) }
+
+// IsPlain reports whether the mode is a direct TCP comparison.
+func (m Mode) IsPlain() bool { return strings.HasPrefix(string(m), "plain-") }
+
+// TCPCC returns the congestion-control algorithm for a plain mode.
+func (m Mode) TCPCC() string {
+	return strings.TrimPrefix(string(m), "plain-")
+}
+
+// Label is the chart/table display name.
+func (m Mode) Label() string {
+	if m == ModeKCP {
+		return "kcp"
+	}
+	return m.TCPCC() + " TCP"
+}
+
+// DefaultTCPCCs is the Cubic-vs-BBR comparison.
+var DefaultTCPCCs = []string{"cubic", "bbr"}
 
 const (
 	defaultKey    = "mc-gost-perf-key"
@@ -38,14 +61,17 @@ type Condition struct {
 	JitterMs int     `json:"jitterMs"`
 }
 
-// Conditions are the six requested test points.
+// Conditions are the editable test points. Add, remove, or change entries;
+// IDs must be unique and labels are used directly in charts and reports.
 var Conditions = []Condition{
-	{ID: "S1", Label: "inter-city", LossPct: 0, RTTMs: 20, JitterMs: 0},
-	{ID: "S2", Label: "inter-city lossy", LossPct: 0.1, RTTMs: 20, JitterMs: 2},
-	{ID: "S3", Label: "same country", LossPct: 0.5, RTTMs: 60, JitterMs: 10},
-	{ID: "S4", Label: "same country lossy", LossPct: 1, RTTMs: 60, JitterMs: 20},
-	{ID: "S5", Label: "Australia", LossPct: 1, RTTMs: 250, JitterMs: 20},
-	{ID: "S6", Label: "Australia mobile", LossPct: 5, RTTMs: 300, JitterMs: 50},
+	{ID: "S1", Label: "ideal", LossPct: 0, RTTMs: 30, JitterMs: 0},
+	{ID: "S2", Label: "minor loss", LossPct: 1, RTTMs: 30, JitterMs: 5},
+	{ID: "S3", Label: "same country", LossPct: 0, RTTMs: 60, JitterMs: 10},
+	{ID: "S4", Label: "same country minor loss", LossPct: 2, RTTMs: 60, JitterMs: 30},
+	{ID: "S5", Label: "same country lossy", LossPct: 8, RTTMs: 60, JitterMs: 30},
+	{ID: "S6", Label: "you're on a plane (air to ground)", LossPct: 3, RTTMs: 150, JitterMs: 50},
+	{ID: "S7", Label: "down under simulator", LossPct: 8, RTTMs: 250, JitterMs: 30},
+	{ID: "S8", Label: "someone is chopping down the cell tower", LossPct: 10, RTTMs: 300, JitterMs: 100},
 }
 
 // Title is the full report label: ID, human label, and numeric conditions.

@@ -108,9 +108,11 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 		opts.Workload.Duration, opts.Workload.PingInterval,
 		mbps(opts.Workload.ClientBytesSec+opts.Workload.ServerBytesSec),
 		mbps(opts.Workload.ClientBytesSec), mbps(opts.Workload.ServerBytesSec))
-	fmt.Fprintf(&b, "- Run settings: %d repetitions, parallel %d, KCP `aes` `mode: fast`, FEC %d/%d, `nocomp: true`, MTU 1350, netem %s.\n",
-		opts.Reps, opts.Parallel, opts.FECData, opts.FECParity, netemState(opts.Netem))
+	modes := modesFor(opts)
+	fmt.Fprintf(&b, "- Run settings: %d repetitions, parallel %d, TCP %s, loss %s, KCP `aes` `mode: fast`, FEC %d/%d, `nocomp: true`, MTU 1350, netem %s.\n",
+		opts.Reps, opts.Parallel, strings.Join(opts.TCPCCs, "+"), lossLabel(opts), opts.FECData, opts.FECParity, netemState(opts.Netem))
 	fmt.Fprintf(&b, "- `wire` is the sum of veth tx bytes, including TCP/UDP/IP, protections, retransmissions, and KCP overhead. `app` is framed payload bytes in both directions at the mock client. `overhead` is wire/app.\n")
+	fmt.Fprintf(&b, "- TCP congestion control applies only to the `*-TCP` plain series; the KCP series is UDP and is unaffected by it.\n")
 	if !opts.Netem {
 		fmt.Fprintf(&b, "- **Smoke mode:** netem was disabled, so these numbers are functional validation, not WAN measurements.\n")
 	}
@@ -118,13 +120,13 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 	fmt.Fprintf(&b, "| Condition | Mode | RTT median | RTT p95 | missed | app MiB | wire MiB | overhead | app KiB/s | failures |\n")
 	fmt.Fprintf(&b, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 	for _, c := range opts.Scenarios {
-		for _, mode := range []Mode{ModePlain, ModeKCP} {
+		for _, mode := range modes {
 			st := stats[c.ID][mode]
 			if st == nil {
 				continue
 			}
 			fmt.Fprintf(&b, "| %s | %s | %.1f ms | %.1f ms | %d | %.2f | %.2f | %.2fx | %.1f | %d |\n",
-				c.Title(), mode, st.median(), st.p95(), st.missed,
+				c.Title(), mode.Label(), st.median(), st.p95(), st.missed,
 				st.appMiB(), st.wireMiB(), st.overhead(), st.throughputKiB(), st.failures)
 		}
 	}
@@ -167,50 +169,50 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 		names = append(names, c.Label)
 		subs = append(subs, fmt.Sprintf("%.3g%% / %dms / %dms", c.LossPct, c.RTTMs, c.JitterMs))
 	}
-	medianPlain, medianKCP := seriesFor(opts.Scenarios, stats, func(s *modeStat) float64 { return s.median() })
-	p95Plain, p95KCP := seriesFor(opts.Scenarios, stats, func(s *modeStat) float64 { return s.p95() })
-	wirePlain, wireKCP := seriesFor(opts.Scenarios, stats, func(s *modeStat) float64 { return s.wireMiB() })
-	overPlain, overKCP := seriesFor(opts.Scenarios, stats, func(s *modeStat) float64 { return s.overhead() })
-	thrPlain, thrKCP := seriesFor(opts.Scenarios, stats, func(s *modeStat) float64 { return s.throughputKiB() })
 
 	if err := writeGroupedBars(filepath.Join(dir, "rtt-median.svg"),
-		"Median application RTT", "Plain TCP vs GOST KCP", cats, names, subs, meta, "ms",
-		chartSeries{"plain", "#60a5fa", medianPlain}, chartSeries{"kcp", "#34d399", medianKCP}); err != nil {
+		"Median application RTT", "Cubic vs BBR vs GOST KCP", cats, names, subs, meta, "ms",
+		seriesFor(opts.Scenarios, stats, modes, func(s *modeStat) float64 { return s.median() })...); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "rtt-p95.svg"),
-		"p95 application RTT", "Plain TCP vs GOST KCP", cats, names, subs, meta, "ms",
-		chartSeries{"plain", "#60a5fa", p95Plain}, chartSeries{"kcp", "#34d399", p95KCP}); err != nil {
+		"p95 application RTT", "Cubic vs BBR vs GOST KCP", cats, names, subs, meta, "ms",
+		seriesFor(opts.Scenarios, stats, modes, func(s *modeStat) float64 { return s.p95() })...); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "traffic-wire.svg"),
 		"WAN wire traffic per run", "Sum of both veth directions", cats, names, subs, meta, "MiB",
-		chartSeries{"plain", "#60a5fa", wirePlain}, chartSeries{"kcp", "#34d399", wireKCP}); err != nil {
+		seriesFor(opts.Scenarios, stats, modes, func(s *modeStat) float64 { return s.wireMiB() })...); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "traffic-overhead.svg"),
 		"Wire bytes per application byte", "Lower is better", cats, names, subs, meta, "x",
-		chartSeries{"plain", "#60a5fa", overPlain}, chartSeries{"kcp", "#34d399", overKCP}); err != nil {
+		seriesFor(opts.Scenarios, stats, modes, func(s *modeStat) float64 { return s.overhead() })...); err != nil {
 		return err
 	}
 	if err := writeGroupedBars(filepath.Join(dir, "throughput.svg"),
 		"Application throughput", "Bidirectional framed payload", cats, names, subs, meta, "KiB/s",
-		chartSeries{"plain", "#60a5fa", thrPlain}, chartSeries{"kcp", "#34d399", thrKCP}); err != nil {
+		seriesFor(opts.Scenarios, stats, modes, func(s *modeStat) float64 { return s.throughputKiB() })...); err != nil {
 		return err
 	}
 
 	// RTT time series per condition.
 	for _, c := range opts.Scenarios {
-		plain := stats[c.ID][ModePlain]
-		kcp := stats[c.ID][ModeKCP]
-		if plain == nil || kcp == nil {
+		var series []chartSeries
+		for _, mode := range modes {
+			st := stats[c.ID][mode]
+			if st != nil {
+				series = append(series, chartSeries{mode.Label(), colorFor(mode), st.rtts})
+			}
+		}
+		if len(series) == 0 {
 			continue
 		}
 		if err := writeLines(filepath.Join(dir, "rtt-"+strings.ToLower(c.ID)+".svg"),
 			fmt.Sprintf("%s · %s — application RTT", c.ID, c.Label),
 			fmt.Sprintf("%.3g%% loss / %dms RTT / %dms jitter", c.LossPct, c.RTTMs, c.JitterMs),
 			meta,
-			chartSeries{"plain", "#60a5fa", plain.rtts}, chartSeries{"kcp", "#34d399", kcp.rtts}); err != nil {
+			series...); err != nil {
 			return err
 		}
 	}
@@ -219,43 +221,64 @@ func writeReport(dir string, results []RunResult, opts RunOptions) error {
 
 func summaryMarkdown(opts RunOptions, stats map[string]map[Mode]*modeStat) string {
 	var b strings.Builder
+	modes := modesFor(opts)
 	fmt.Fprintf(&b, "## mc-gost synthetic performance\n\n")
-	fmt.Fprintf(&b, "`%s` · %s · %.2f Mbps total (%.2f up / %.2f down) · %s · %d reps · parallel %d\n\n",
+	fmt.Fprintf(&b, "`%s` · %s · %.2f Mbps total (%.2f up / %.2f down) · %s · %d reps · parallel %d · loss %s · TCP %s\n\n",
 		opts.Commit, opts.CommitTime,
 		mbps(opts.Workload.ClientBytesSec+opts.Workload.ServerBytesSec),
 		mbps(opts.Workload.ClientBytesSec), mbps(opts.Workload.ServerBytesSec),
-		opts.Workload.Duration, opts.Reps, opts.Parallel)
-	fmt.Fprintf(&b, "| Condition | plain median / p95 | KCP median / p95 | plain wire | KCP wire | KCP overhead |\n")
-	fmt.Fprintf(&b, "|---|---:|---:|---:|---:|---:|\n")
+		opts.Workload.Duration, opts.Reps, opts.Parallel, lossLabel(opts), strings.Join(opts.TCPCCs, "+"))
+	fmt.Fprintf(&b, "| Condition | Mode | median / p95 | wire | overhead |\n")
+	fmt.Fprintf(&b, "|---|---|---:|---:|---:|\n")
 	for _, c := range opts.Scenarios {
-		p := stats[c.ID][ModePlain]
-		k := stats[c.ID][ModeKCP]
-		if p == nil || k == nil {
-			continue
+		for _, mode := range modes {
+			st := stats[c.ID][mode]
+			if st == nil {
+				continue
+			}
+			fmt.Fprintf(&b, "| %s | %s | %.1f / %.1f ms | %.2f MiB | %.2fx |\n",
+				c.Title(), mode.Label(), st.median(), st.p95(), st.wireMiB(), st.overhead())
 		}
-		fmt.Fprintf(&b, "| %s | %.1f / %.1f ms | %.1f / %.1f ms | %.2f MiB | %.2f MiB | %.2fx |\n",
-			c.Title(), p.median(), p.p95(), k.median(), k.p95(), p.wireMiB(), k.wireMiB(), k.overhead())
 	}
 	fmt.Fprintf(&b, "\nArtifacts: `report.md`, `data.json`, `rtt-*.svg`, `traffic-*.svg`, `throughput.svg`.\n")
 	return b.String()
 }
 
-func seriesFor(conds []Condition, stats map[string]map[Mode]*modeStat, f func(*modeStat) float64) (plain, kcp []float64) {
-	for _, c := range conds {
-		p := stats[c.ID][ModePlain]
-		k := stats[c.ID][ModeKCP]
-		if p != nil {
-			plain = append(plain, f(p))
-		} else {
-			plain = append(plain, 0)
+func seriesFor(conds []Condition, stats map[string]map[Mode]*modeStat, modes []Mode, f func(*modeStat) float64) []chartSeries {
+	out := make([]chartSeries, 0, len(modes))
+	for _, mode := range modes {
+		vals := make([]float64, 0, len(conds))
+		for _, c := range conds {
+			st := stats[c.ID][mode]
+			if st == nil {
+				vals = append(vals, 0)
+				continue
+			}
+			vals = append(vals, f(st))
 		}
-		if k != nil {
-			kcp = append(kcp, f(k))
-		} else {
-			kcp = append(kcp, 0)
-		}
+		out = append(out, chartSeries{mode.Label(), colorFor(mode), vals})
 	}
-	return plain, kcp
+	return out
+}
+
+func colorFor(mode Mode) string {
+	switch mode {
+	case ModeKCP:
+		return "#34d399"
+	case PlainMode("cubic"):
+		return "#60a5fa"
+	case PlainMode("bbr"):
+		return "#f59e0b"
+	default:
+		return "#a78bfa"
+	}
+}
+
+func lossLabel(opts RunOptions) string {
+	if opts.LossModel == "bursty" {
+		return fmt.Sprintf("bursty corr=%d%%", opts.LossCorrelation)
+	}
+	return "random"
 }
 
 func nowUTC() string { return time.Now().UTC().Format("2006-01-02 15:04:05 UTC") }
@@ -277,10 +300,11 @@ func chartMetadata(opts RunOptions) chartMeta {
 		netem = "on"
 	}
 	settings := fmt.Sprintf(
-		"%.2f Mbps (%.2f up / %.2f down) · %s · %d reps · parallel %d · KCP AES fast FEC %d/%d nocomp · MTU 1350 · netem %s",
+		"%.2f Mbps (%.2f/%.2f) · %s · %d reps · par %d · TCP %s · loss %s · KCP AES fast FEC %d/%d nocomp MTU 1350 · netem %s",
 		mbps(opts.Workload.ClientBytesSec+opts.Workload.ServerBytesSec),
 		mbps(opts.Workload.ClientBytesSec), mbps(opts.Workload.ServerBytesSec),
 		opts.Workload.Duration, opts.Reps, opts.Parallel,
+		strings.Join(opts.TCPCCs, "+"), lossLabel(opts),
 		opts.FECData, opts.FECParity, netem,
 	)
 	return chartMeta{
@@ -332,7 +356,15 @@ func writeGroupedBars(path, title, subtitle string, cats, names, subs []string, 
 		return writeSVG(path, b.String())
 	}
 	groupW := float64(plotW) / float64(n)
-	barW := groupW * 0.32
+	if len(series) == 0 {
+		return writeSVG(path, b.String())
+	}
+	gap := groupW * 0.03
+	barW := (groupW*0.78 - gap*float64(len(series)-1)) / float64(len(series))
+	if barW < 2 {
+		barW = 2
+	}
+	totalW := float64(len(series))*barW + float64(len(series)-1)*gap
 	for i, cat := range cats {
 		x0 := float64(mL) + float64(i)*groupW
 		for j, s := range series {
@@ -341,11 +373,11 @@ func writeGroupedBars(path, title, subtitle string, cats, names, subs []string, 
 			}
 			v := s.values[i]
 			h := v / maxV * float64(plotH)
-			x := x0 + groupW*0.5 - barW + float64(j)*barW*1.1
+			x := x0 + (groupW-totalW)/2 + float64(j)*(barW+gap)
 			y := float64(mT+plotH) - h
 			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" fill="%s" rx="2"/>`+"\n", x, y, barW, h, s.color)
-			if v > 0 {
-				fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="11" text-anchor="middle" fill="#d1d5db">%s</text>`+"\n",
+			if v > 0 && barW >= 34 {
+				fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="10" text-anchor="middle" fill="#d1d5db">%s</text>`+"\n",
 					x+barW/2, y-5, html.EscapeString(fmt.Sprintf("%.1f", v)))
 			}
 		}
@@ -354,7 +386,11 @@ func writeGroupedBars(path, title, subtitle string, cats, names, subs []string, 
 			x0+groupW/2, float64(mT+plotH+22), html.EscapeString(label))
 		nameLines := []string(nil)
 		if i < len(names) {
-			nameLines = wrapLabel(names[i], 20)
+			maxChars := int(groupW / 6.5)
+			if maxChars < 10 {
+				maxChars = 10
+			}
+			nameLines = wrapLabel(names[i], maxChars)
 		}
 		for j, line := range nameLines {
 			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" font-size="11" text-anchor="middle" fill="#cbd5e1">%s</text>`+"\n",
@@ -472,8 +508,9 @@ func maxInt(a, b int) int {
 	return b
 }
 
-// wrapLabel wraps a short scenario label into at most two lines. Longer labels
-// are truncated with an ellipsis so adjacent chart categories cannot overlap.
+// wrapLabel wraps a short scenario label into at most three lines. Longer
+// labels are truncated with an ellipsis so adjacent chart categories cannot
+// overlap.
 func wrapLabel(s string, max int) []string {
 	fields := strings.Fields(s)
 	if len(fields) == 0 {
@@ -495,15 +532,15 @@ func wrapLabel(s string, max int) []string {
 		}
 		lines = append(lines, cur)
 		cur = f
-		if len(lines) == 2 {
+		if len(lines) == 3 {
 			break
 		}
 	}
-	if len(lines) < 2 && cur != "" {
+	if len(lines) < 3 && cur != "" {
 		lines = append(lines, cur)
 	}
-	if len(lines) == 2 && cur != "" && lines[1] != cur {
-		lines[1] += "…"
+	if len(lines) == 3 && cur != "" && lines[2] != cur {
+		lines[2] += "…"
 	}
 	return lines
 }

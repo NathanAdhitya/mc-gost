@@ -27,9 +27,12 @@ func TestWriteReport(t *testing.T) {
 	var results []RunResult
 	for rep := 1; rep <= 2; rep++ {
 		for _, c := range conds {
-			for _, mode := range []Mode{ModePlain, ModeKCP} {
+			for _, mode := range []Mode{PlainMode("cubic"), PlainMode("bbr"), ModeKCP} {
 				rtt := 12.0
-				if mode == ModeKCP {
+				switch mode {
+				case PlainMode("bbr"):
+					rtt = 15.0
+				case ModeKCP:
 					rtt = 18.0
 				}
 				results = append(results, RunResult{
@@ -48,13 +51,16 @@ func TestWriteReport(t *testing.T) {
 		}
 	}
 	opts := RunOptions{
-		Scenarios:  conds,
-		Workload:   DefaultWorkload(),
-		FECData:    10,
-		FECParity:  3,
-		Parallel:   2,
-		Commit:     "abc1234",
-		CommitTime: "2026-12-14 12:00 UTC",
+		Scenarios:       conds,
+		Workload:        DefaultWorkload(),
+		FECData:         10,
+		FECParity:       3,
+		Parallel:        2,
+		Commit:          "abc1234",
+		CommitTime:      "2026-12-14 12:00 UTC",
+		TCPCCs:          []string{"cubic", "bbr"},
+		LossModel:       "bursty",
+		LossCorrelation: 75,
 	}
 	if err := writeReport(dir, results, opts); err != nil {
 		t.Fatalf("writeReport: %v", err)
