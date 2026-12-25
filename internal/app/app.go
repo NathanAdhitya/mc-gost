@@ -47,6 +47,13 @@ type Status struct {
 	Version             string `json:"version"`
 }
 
+// Stats is the combined local statistics snapshot for the UI. It is collected
+// in-process only; nothing is exported or sent over the network.
+type Stats struct {
+	Proxy  proxy.Stats      `json:"proxy"`
+	Tunnel gosttunnel.Stats `json:"tunnel"`
+}
+
 // App is the headless application core.
 type App struct {
 	mu           sync.Mutex
@@ -252,6 +259,14 @@ func (a *App) Status() Status {
 		st.DNSWarning = ""
 	}
 	return st
+}
+
+// Stats returns the current local connection and tunnel statistics.
+func (a *App) Stats() Stats {
+	return Stats{
+		Proxy:  a.proxy.Stats(),
+		Tunnel: a.tunnels.Stats(),
+	}
 }
 
 // Logs returns entries newer than id.

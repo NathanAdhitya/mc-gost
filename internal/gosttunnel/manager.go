@@ -15,6 +15,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gostconnector "github.com/go-gost/core/connector"
@@ -89,7 +90,13 @@ type entry struct {
 
 	refs     int
 	health   health
+	created  time.Time
 	lastUsed time.Time
+
+	// Stats counters for active streams and payload bytes on this generation.
+	activeStreams atomic.Int64
+	upBytes       atomic.Uint64
+	downBytes     atomic.Uint64
 }
 
 type creation struct {
@@ -111,6 +118,18 @@ type Manager struct {
 	newBase func(endpoint string) *trackedDialer
 
 	closedCh chan struct{}
+
+	// Cumulative counters for local UI stats. They are never reset on Clear or
+	// Close so rates remain meaningful for the lifetime of the process.
+	upBytes       atomic.Uint64
+	downBytes     atomic.Uint64
+	activeStreams atomic.Int64
+	totalStreams  atomic.Uint64
+	dialAttempts  atomic.Uint64
+	dialFailures  atomic.Uint64
+	dialNanos     atomic.Int64
+	lastDialNanos atomic.Int64
+	taints        atomic.Uint64
 
 	mu         sync.Mutex
 	closed     bool
@@ -180,6 +199,19 @@ func (m *Manager) defaultDialer(md gostmetadata.Metadata) (gostdialer.Dialer, er
 // Dial returns one forward-connector stream over a healthy KCP generation.
 // The caller owns the returned net.Conn and must Close it.
 func (m *Manager) Dial(ctx context.Context, cfg config.Config) (net.Conn, error) {
+	start := time.Now()
+	m.dialAttempts.Add(1)
+	conn, err := m.dial(ctx, cfg)
+	elapsed := time.Since(start)
+	m.dialNanos.Add(int64(elapsed))
+	m.lastDialNanos.Store(int64(elapsed))
+	if err != nil {
+		m.dialFailures.Add(1)
+	}
+	return conn, err
+}
+
+func (m *Manager) dial(ctx context.Context, cfg config.Config) (net.Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -263,6 +295,7 @@ func (m *Manager) newEntryLocked(fingerprint, endpoint string, c *creation) (*en
 		}
 	}
 	m.generation++
+	now := time.Now()
 	e := &entry{
 		fingerprint: fingerprint,
 		endpoint:    endpoint,
@@ -271,7 +304,8 @@ func (m *Manager) newEntryLocked(fingerprint, endpoint string, c *creation) (*en
 		creation:    c,
 		refs:        1, // held by the dial attempt until the stream is returned
 		health:      healthOpening,
-		lastUsed:    time.Now(),
+		created:     now,
+		lastUsed:    now,
 	}
 	m.entries[e] = struct{}{}
 	return e, nil
@@ -381,6 +415,9 @@ func (m *Manager) open(ctx context.Context, e *entry, created bool, cfg config.C
 			return nil, err
 		}
 	}
+	e.activeStreams.Add(1)
+	m.activeStreams.Add(1)
+	m.totalStreams.Add(1)
 	return &streamConn{Conn: stream, manager: m, entry: e}, nil
 }
 
@@ -446,13 +483,17 @@ func (m *Manager) taint(e *entry, op string, cause error) {
 		return
 	}
 	wasTainted := e.health == healthTainted
-	if e.health == healthHealthy {
+	taintedNow := e.health == healthHealthy
+	if taintedNow {
 		e.health = healthTainted
 	}
 	e.lastUsed = time.Now()
 	generation, endpoint := e.generation, e.endpoint
 	m.mu.Unlock()
 
+	if taintedNow {
+		m.taints.Add(1)
+	}
 	if !wasTainted {
 		m.logger.Warnf("tunnel: generation %d for %s tainted (%s): %v", generation, endpoint, op, cause)
 	}

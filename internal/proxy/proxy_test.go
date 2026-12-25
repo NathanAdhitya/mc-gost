@@ -435,3 +435,60 @@ func (s *sliceReader) ReadByte() (byte, error) {
 	s.i++
 	return c, nil
 }
+
+func TestStatsCountsConnections(t *testing.T) {
+	cfg := testConfig()
+	disc := &fakeDiscovery{cached: &cfg}
+	tun := &fakeTunnels{queue: make(chan net.Conn, 2)}
+	s := startTestServer(t, Options{Discovery: disc, Tunnels: tun})
+
+	if st := s.Stats(); st != (Stats{}) {
+		t.Fatalf("initial stats = %+v, want zero", st)
+	}
+
+	// Status connection forwarded through the tunnel.
+	client := dialServer(t, s)
+	if _, err := client.Write(append(handshakeBytes("mc.example.com", 763, 1), statusRequestBytes()...)); err != nil {
+		t.Fatal(err)
+	}
+	upstream := <-tun.queue
+	waitFor(t, func() bool {
+		st := s.Stats()
+		return st.Active == 1 && st.Connected == 1
+	})
+	st := s.Stats()
+	if st.Total != 1 || st.Status != 1 || st.Login != 0 {
+		t.Fatalf("stats after status conn = %+v", st)
+	}
+	client.Close()
+	upstream.Close()
+	waitFor(t, func() bool {
+		st := s.Stats()
+		return st.Active == 0 && st.Connected == 0
+	})
+
+	// Login connection.
+	client = dialServer(t, s)
+	if _, err := client.Write(handshakeBytes("mc.example.com", 763, 2)); err != nil {
+		t.Fatal(err)
+	}
+	upstream = <-tun.queue
+	waitFor(t, func() bool {
+		st := s.Stats()
+		return st.Active == 1 && st.Connected == 1
+	})
+	st = s.Stats()
+	if st.Total != 2 || st.Status != 1 || st.Login != 1 {
+		t.Fatalf("stats after login conn = %+v", st)
+	}
+	client.Close()
+	upstream.Close()
+	waitFor(t, func() bool {
+		st := s.Stats()
+		return st.Active == 0 && st.Connected == 0
+	})
+
+	if st := s.Stats(); st.Total != 2 || st.Status != 1 || st.Login != 1 {
+		t.Fatalf("final cumulative stats = %+v", st)
+	}
+}

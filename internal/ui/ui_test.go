@@ -47,6 +47,12 @@ func TestServiceBindings(t *testing.T) {
 		t.Errorf("settings = %+v, want defaults", got)
 	}
 
+	stats := s.GetStats()
+	if stats.Proxy.Active != 0 || stats.Proxy.Total != 0 ||
+		stats.Tunnel.Generations != 0 || len(stats.Tunnel.Sessions) != 0 {
+		t.Errorf("initial GetStats = %+v, want zero proxy and tunnel state", stats)
+	}
+
 	if got := s.LogDir(); got != dir {
 		t.Errorf("LogDir = %q, want %q", got, dir)
 	}

@@ -51,6 +51,250 @@ async function refreshStatus() {
   }
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+const HISTORY_MS = 60000;
+const HISTORY_MAX = 240;
+
+let statsPrev = null;
+let statsPrevAt = 0;
+let statsHistory = [];
+
+function fmtBytes(n) {
+  const v = Math.max(0, Number(n) || 0);
+  if (v < 1024) return `${Math.round(v)} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let x = v / 1024;
+  let i = 0;
+  while (x >= 1024 && i < units.length - 1) {
+    x /= 1024;
+    i++;
+  }
+  const digits = x >= 100 ? 0 : x >= 10 ? 1 : 2;
+  return `${x.toFixed(digits)} ${units[i]}`;
+}
+
+function fmtRate(n) { return `${fmtBytes(n)}/s`; }
+
+function fmtRateNumber(n) {
+  const v = Number(n) || 0;
+  if (v <= 0) return "0";
+  if (v < 10) return v.toFixed(1);
+  if (v < 1000) return String(Math.round(v));
+  return Math.round(v).toLocaleString("en-US");
+}
+
+function fmtCount(n) {
+  const v = Math.max(0, Math.round(Number(n) || 0));
+  return v.toLocaleString("en-US");
+}
+
+function fmtMs(ms) {
+  const v = Number(ms) || 0;
+  if (v <= 0) return "0 ms";
+  if (v < 10) return `${v.toFixed(1)} ms`;
+  return `${Math.round(v)} ms`;
+}
+
+function fmtAge(seconds) {
+  let s = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+function counterRate(cur, prev, dtMs) {
+  if (prev === undefined || prev === null || dtMs <= 0) return 0;
+  const delta = Number(cur) - Number(prev);
+  if (!Number.isFinite(delta) || delta < 0) return 0;
+  return delta / (dtMs / 1000);
+}
+
+function updateStats(st, rates) {
+  const p = st.proxy || {};
+  const t = st.tunnel || {};
+  const k = t.kcp || {};
+
+  $("stat-active").textContent = fmtCount(p.active);
+  $("stat-active-sub").textContent = `${fmtCount(p.connected)} tunneled`;
+  $("stat-total").textContent = fmtCount(p.total);
+  $("stat-total-sub").textContent = `${fmtCount(p.status)} status · ${fmtCount(p.login)} login`;
+
+  $("stat-up").textContent = fmtRate(rates.up);
+  $("stat-up-sub").textContent = `${fmtBytes(t.upBytes)} total`;
+  $("stat-down").textContent = fmtRate(rates.down);
+  $("stat-down-sub").textContent = `${fmtBytes(t.downBytes)} total`;
+  $("stat-wire-out").textContent = fmtRate(rates.wireOut);
+  $("stat-wire-out-sub").textContent = `${fmtBytes(k.outBytes)} total`;
+  $("stat-wire-in").textContent = fmtRate(rates.wireIn);
+  $("stat-wire-in-sub").textContent = `${fmtBytes(k.inBytes)} total`;
+
+  const ratio = k.outSegs > 0 ? (k.retransSegs / k.outSegs) * 100 : 0;
+  $("stat-retrans").textContent = `${fmtRateNumber(rates.retrans)}/s`;
+  $("stat-retrans-sub").textContent = `${fmtCount(k.retransSegs)} total · ${ratio.toFixed(2)}% of segments`;
+
+  $("stat-sessions").textContent = `${fmtCount(t.healthy)} healthy`;
+  let sessSub = `${fmtCount(t.generations)} cached · ${fmtCount(k.currEstab)} KCP estab · avg dial ${fmtMs(t.avgDialMs)}`;
+  const extras = [];
+  if (t.opening > 0) extras.push(`${fmtCount(t.opening)} opening`);
+  if (t.tainted > 0) extras.push(`${fmtCount(t.tainted)} tainted`);
+  if (extras.length) sessSub += ` · ${extras.join(" · ")}`;
+  $("stat-sessions-sub").textContent = sessSub;
+
+  const fails = Number(t.dialFailures) || 0;
+  $("stat-errors").textContent = `${fmtCount(fails)} dial ${fails === 1 ? "fail" : "fails"}`;
+  const inErrs = (Number(k.inErrs) || 0) + (Number(k.kcpInErrors) || 0) + (Number(k.inCsumErrors) || 0);
+  $("stat-errors-sub").textContent = `${fmtCount(t.taints)} taints · ${fmtCount(inErrs)} KCP in errors`;
+}
+
+function renderSessions(sessions) {
+  const body = $("sessions-body");
+  body.replaceChildren();
+  if (!sessions || sessions.length === 0) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 7;
+    td.className = "muted empty";
+    td.textContent = "No tunnel sessions";
+    tr.appendChild(td);
+    body.appendChild(tr);
+    return;
+  }
+  const knownStates = new Set(["healthy", "opening", "tainted", "unknown"]);
+  for (const s of sessions) {
+    const tr = document.createElement("tr");
+    const state = knownStates.has(s.state) ? s.state : "unknown";
+    const cells = [
+      [fmtCount(s.generation), "num"],
+      [s.endpoint || "—", "endpoint"],
+      [s.state || "unknown", `state state-${state}`],
+      [fmtCount(s.streams), "num"],
+      [fmtBytes(s.upBytes), "num"],
+      [fmtBytes(s.downBytes), "num"],
+      [fmtAge(s.ageSeconds), "num"],
+    ];
+    for (const [value, cls] of cells) {
+      const td = document.createElement("td");
+      if (cls) td.className = cls;
+      td.textContent = value;
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+}
+
+function niceMax(v) {
+  if (!Number.isFinite(v) || v <= 0) return 1;
+  const exp = Math.floor(Math.log10(v));
+  const base = Math.pow(10, exp);
+  const frac = v / base;
+  const nice = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 5 ? 5 : 10;
+  return nice * base;
+}
+
+function renderChart(svgId, samples, keys, classes, peakId, now, formatValue) {
+  const svg = $(svgId);
+  const W = 600;
+  const H = 140;
+  const PAD = 6;
+  const t0 = now - HISTORY_MS;
+  const visible = samples.filter((p) => p.t >= t0 && p.t <= now + 500);
+
+  let peak = 0;
+  for (const sample of visible) {
+    for (const key of keys) {
+      const v = Math.max(0, Number(sample[key]) || 0);
+      if (v > peak) peak = v;
+    }
+  }
+  const max = niceMax(peak);
+
+  svg.replaceChildren();
+  for (let i = 0; i <= 4; i++) {
+    const y = PAD + ((H - 2 * PAD) * i) / 4;
+    const line = document.createElementNS(SVG_NS, "line");
+    line.setAttribute("x1", "0");
+    line.setAttribute("x2", String(W));
+    line.setAttribute("y1", y.toFixed(1));
+    line.setAttribute("y2", y.toFixed(1));
+    line.setAttribute("class", "grid");
+    svg.appendChild(line);
+  }
+
+  for (const key of keys) {
+    const pts = [];
+    for (const sample of visible) {
+      const v = Math.max(0, Number(sample[key]) || 0);
+      const x = PAD + (W - 2 * PAD) * Math.min(1, Math.max(0, (sample.t - t0) / HISTORY_MS));
+      const y = H - PAD - (H - 2 * PAD) * Math.min(1, v / max);
+      pts.push([x, y]);
+    }
+    if (pts.length === 0) continue;
+    let d = pts.map((pt, i) => `${i === 0 ? "M" : "L"}${pt[0].toFixed(2)} ${pt[1].toFixed(2)}`).join(" ");
+    if (pts.length === 1) {
+      d += ` L${(pts[0][0] + 0.05).toFixed(2)} ${pts[0][1].toFixed(2)}`;
+    }
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("class", `series ${classes[key] || ""}`);
+    svg.appendChild(path);
+  }
+
+  const peakEl = $(peakId);
+  if (peakEl) peakEl.textContent = `peak ${formatValue(peak)}`;
+}
+
+async function refreshStats() {
+  try {
+    const st = await Service.GetStats();
+    const now = performance.now();
+    const dt = statsPrev ? now - statsPrevAt : 0;
+    const prev = statsPrev;
+    const prevT = prev ? prev.tunnel : null;
+    const prevK = prevT ? prevT.kcp : null;
+    const rates = {
+      up: prevT ? counterRate(st.tunnel.upBytes, prevT.upBytes, dt) : 0,
+      down: prevT ? counterRate(st.tunnel.downBytes, prevT.downBytes, dt) : 0,
+      wireOut: prevK ? counterRate(st.tunnel.kcp.outBytes, prevK.outBytes, dt) : 0,
+      wireIn: prevK ? counterRate(st.tunnel.kcp.inBytes, prevK.inBytes, dt) : 0,
+      retrans: prevK ? counterRate(st.tunnel.kcp.retransSegs, prevK.retransSegs, dt) : 0,
+    };
+    if (prev && dt > 0) {
+      statsHistory.push({ t: now, ...rates });
+      const cutoff = now - HISTORY_MS;
+      statsHistory = statsHistory.filter((p) => p.t >= cutoff);
+      if (statsHistory.length > HISTORY_MAX) {
+        statsHistory = statsHistory.slice(-HISTORY_MAX);
+      }
+    }
+    statsPrev = st;
+    statsPrevAt = now;
+    updateStats(st, rates);
+    renderSessions(st.tunnel.sessions || []);
+    renderChart(
+      "chart-throughput",
+      statsHistory,
+      ["up", "down", "wireOut", "wireIn"],
+      { up: "line-up", down: "line-down", wireOut: "line-wire-out", wireIn: "line-wire-in" },
+      "chart-throughput-peak",
+      now,
+      fmtRate,
+    );
+    renderChart(
+      "chart-retrans",
+      statsHistory,
+      ["retrans"],
+      { retrans: "line-retrans" },
+      "chart-retrans-peak",
+      now,
+      (v) => `${fmtRateNumber(v)}/s`,
+    );
+  } catch (err) {
+    console.error("stats", err);
+  }
+}
+
 async function refreshLogs(reset = false) {
   try {
     if (reset) {
@@ -215,8 +459,10 @@ function formatDoctor(res) {
 
 await loadSettings();
 await refreshStatus();
+await refreshStats();
 await refreshLogs(true);
 setInterval(refreshStatus, 1000);
+setInterval(refreshStats, 1000);
 setInterval(() => refreshLogs(false), 1000);
 setInterval(async () => {
   try { $("log-dir").textContent = "Logs: " + (await Service.LogDir()); } catch (_) {}

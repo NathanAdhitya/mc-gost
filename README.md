@@ -49,6 +49,8 @@ SmartScreen may warn on first launch; verify the published SHA-256 checksums.
 2. Connect Minecraft to the published subdomain.
 3. The first status ping may show `mc-gost: connecting...` while discovery runs.
 4. Status pings are throttled; login and transfer connections are not.
+5. The Stats panel shows live payload and KCP wire throughput, retransmits, and
+   cached tunnel sessions. Counters are local only and are never sent anywhere.
 
 If the listener port is busy, change it in Settings and save. The app keeps the
 window open and shows the bind error.

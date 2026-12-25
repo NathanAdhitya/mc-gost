@@ -84,6 +84,22 @@ func TestNewDefaults(t *testing.T) {
 	}
 }
 
+func TestStatsInitial(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	a := newTestApp(t, settingsPath, logPath)
+
+	st := a.Stats()
+	if st.Proxy.Active != 0 || st.Proxy.Connected != 0 || st.Proxy.Total != 0 ||
+		st.Proxy.Status != 0 || st.Proxy.Login != 0 {
+		t.Errorf("initial proxy stats = %+v, want zero", st.Proxy)
+	}
+	if st.Tunnel.Generations != 0 || st.Tunnel.ActiveStreams != 0 ||
+		st.Tunnel.TotalStreams != 0 || st.Tunnel.DialAttempts != 0 ||
+		len(st.Tunnel.Sessions) != 0 {
+		t.Errorf("initial tunnel stats = %+v, want zero", st.Tunnel)
+	}
+}
+
 func TestSaveSettingsRoundTrip(t *testing.T) {
 	settingsPath, logPath, _ := testPaths(t)
 	port := freeLoopbackPort(t)

@@ -6,6 +6,60 @@
 // @ts-ignore: Unused imports
 import { Create as $Create } from "/wails/runtime.js";
 
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as gosttunnel$0 from "../gosttunnel/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as proxy$0 from "../proxy/models.js";
+
+/**
+ * Stats is the combined local statistics snapshot for the UI. It is collected
+ * in-process only; nothing is exported or sent over the network.
+ */
+export class Stats {
+    /**
+     * Creates a new Stats instance.
+     * @param {Partial<Stats>} [$$source = {}] - The source object to create the Stats.
+     */
+    constructor($$source = {}) {
+        if (!("proxy" in $$source)) {
+            /**
+             * @member
+             * @type {proxy$0.Stats}
+             */
+            this["proxy"] = (new proxy$0.Stats());
+        }
+        if (!("tunnel" in $$source)) {
+            /**
+             * @member
+             * @type {gosttunnel$0.Stats}
+             */
+            this["tunnel"] = (new gosttunnel$0.Stats());
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new Stats instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {Stats}
+     */
+    static createFrom($$source = {}) {
+        const $$createField0_0 = $$createType0;
+        const $$createField1_0 = $$createType1;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("proxy" in $$parsedSource) {
+            $$parsedSource["proxy"] = $$createField0_0($$parsedSource["proxy"]);
+        }
+        if ("tunnel" in $$parsedSource) {
+            $$parsedSource["tunnel"] = $$createField1_0($$parsedSource["tunnel"]);
+        }
+        return new Stats(/** @type {Partial<Stats>} */($$parsedSource));
+    }
+}
+
 /**
  * Status is the combined UI status.
  */
@@ -134,3 +188,7 @@ export class Status {
         return new Status(/** @type {Partial<Status>} */($$parsedSource));
     }
 }
+
+// Private type creation functions
+const $$createType0 = proxy$0.Stats.createFrom;
+const $$createType1 = gosttunnel$0.Stats.createFrom;

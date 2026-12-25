@@ -34,6 +34,9 @@ func (s *Service) ServiceName() string { return "MCGost" }
 // GetStatus returns the current proxy status.
 func (s *Service) GetStatus() app.Status { return s.app.Status() }
 
+// GetStats returns the current local connection and tunnel statistics.
+func (s *Service) GetStats() app.Stats { return s.app.Stats() }
+
 // GetLogs returns log entries newer than id.
 func (s *Service) GetLogs(id int64) []logging.Entry { return s.app.Logs(id) }
 

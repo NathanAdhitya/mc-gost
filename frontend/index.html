@@ -45,6 +45,105 @@
   </section>
 
   <section>
+    <h2>Stats</h2>
+    <div class="grid stats">
+      <div>
+        <label>Active connections</label>
+        <strong id="stat-active" class="stat-value">0</strong>
+        <span id="stat-active-sub" class="sub">0 tunneled</span>
+      </div>
+      <div>
+        <label>Total connections</label>
+        <strong id="stat-total" class="stat-value">0</strong>
+        <span id="stat-total-sub" class="sub">0 status · 0 login</span>
+      </div>
+      <div>
+        <label>Upload (payload)</label>
+        <strong id="stat-up" class="stat-value">0 B/s</strong>
+        <span id="stat-up-sub" class="sub">0 B total</span>
+      </div>
+      <div>
+        <label>Download (payload)</label>
+        <strong id="stat-down" class="stat-value">0 B/s</strong>
+        <span id="stat-down-sub" class="sub">0 B total</span>
+      </div>
+      <div>
+        <label>KCP wire out</label>
+        <strong id="stat-wire-out" class="stat-value">0 B/s</strong>
+        <span id="stat-wire-out-sub" class="sub">0 B total</span>
+      </div>
+      <div>
+        <label>KCP wire in</label>
+        <strong id="stat-wire-in" class="stat-value">0 B/s</strong>
+        <span id="stat-wire-in-sub" class="sub">0 B total</span>
+      </div>
+      <div>
+        <label>Retransmits</label>
+        <strong id="stat-retrans" class="stat-value">0/s</strong>
+        <span id="stat-retrans-sub" class="sub">0 total · 0% of segments</span>
+      </div>
+      <div>
+        <label>Sessions</label>
+        <strong id="stat-sessions" class="stat-value">0 healthy</strong>
+        <span id="stat-sessions-sub" class="sub">0 cached · 0 KCP established</span>
+      </div>
+      <div>
+        <label>Errors</label>
+        <strong id="stat-errors" class="stat-value">0 dial fails</strong>
+        <span id="stat-errors-sub" class="sub">0 taints · 0 KCP in errors</span>
+      </div>
+    </div>
+
+    <div class="charts">
+      <div class="chart-card">
+        <div class="chart-head">
+          <h3>Throughput</h3>
+          <div class="legend">
+            <span class="legend-item"><i class="swatch up"></i>Upload</span>
+            <span class="legend-item"><i class="swatch down"></i>Download</span>
+            <span class="legend-item"><i class="swatch wire-out"></i>KCP out</span>
+            <span class="legend-item"><i class="swatch wire-in"></i>KCP in</span>
+          </div>
+          <span id="chart-throughput-peak" class="muted chart-peak"></span>
+        </div>
+        <svg id="chart-throughput" class="chart" viewBox="0 0 600 140" preserveAspectRatio="none" role="img" aria-label="Tunnel throughput over the last 60 seconds"></svg>
+        <div class="chart-axis muted"><span>60s ago</span><span>now</span></div>
+      </div>
+      <div class="chart-card">
+        <div class="chart-head">
+          <h3>KCP retransmits</h3>
+          <div class="legend">
+            <span class="legend-item"><i class="swatch retrans"></i>Retransmitted segments</span>
+          </div>
+          <span id="chart-retrans-peak" class="muted chart-peak"></span>
+        </div>
+        <svg id="chart-retrans" class="chart" viewBox="0 0 600 140" preserveAspectRatio="none" role="img" aria-label="KCP retransmitted segments per second over the last 60 seconds"></svg>
+        <div class="chart-axis muted"><span>60s ago</span><span>now</span></div>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table class="sessions">
+        <thead>
+          <tr>
+            <th>Gen</th>
+            <th>Endpoint</th>
+            <th>State</th>
+            <th class="num">Streams</th>
+            <th class="num">Up</th>
+            <th class="num">Down</th>
+            <th class="num">Age</th>
+          </tr>
+        </thead>
+        <tbody id="sessions-body">
+          <tr><td colspan="7" class="muted empty">No tunnel sessions</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted stats-note">Local only. Payload is measured at the tunnel stream; KCP counters come from kcp-go's process-wide SNMP collector and cover the whole app.</p>
+  </section>
+
+  <section>
     <h2>Log</h2>
     <div class="actions">
       <label class="inline"><input type="checkbox" id="autoscroll" checked> Auto-scroll</label>

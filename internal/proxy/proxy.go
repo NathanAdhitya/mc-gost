@@ -50,6 +50,15 @@ type Options struct {
 	GlobalStatusBurst     float64
 }
 
+// Stats is a point-in-time snapshot of connection counters.
+type Stats struct {
+	Active    int    `json:"active"`
+	Connected int    `json:"connected"`
+	Total     uint64 `json:"total"`
+	Status    uint64 `json:"status"`
+	Login     uint64 `json:"login"`
+}
+
 // Snapshot is a UI-friendly view of the proxy state.
 type Snapshot struct {
 	State     string `json:"state"`
@@ -84,6 +93,9 @@ type Server struct {
 	lastErr     string
 	active      int
 	connected   int
+	totalConns  uint64
+	statusConns uint64
+	loginConns  uint64
 	conns       map[net.Conn]struct{}
 	tunnelConns map[net.Conn]struct{}
 	warned      map[string]bool
@@ -345,6 +357,19 @@ func (s *Server) Snapshot() Snapshot {
 	}
 }
 
+// Stats returns the current connection counters.
+func (s *Server) Stats() Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return Stats{
+		Active:    s.active,
+		Connected: s.connected,
+		Total:     s.totalConns,
+		Status:    s.statusConns,
+		Login:     s.loginConns,
+	}
+}
+
 func (s *Server) setErrorLocked(err error) {
 	s.bindErr = err.Error()
 	s.lastErr = truncate(err.Error(), 512)
@@ -402,6 +427,7 @@ func (s *Server) startHandler(conn net.Conn, ls *listenerState) bool {
 	}
 	s.conns[conn] = struct{}{}
 	s.active++
+	s.totalConns++
 	s.wg.Add(1)
 	return true
 }
@@ -497,6 +523,11 @@ func (s *Server) handle(conn net.Conn) {
 	domainHeld = true
 	s.mu.Lock()
 	s.lastHost = host
+	if hs.NextState == 1 {
+		s.statusConns++
+	} else {
+		s.loginConns++
+	}
 	s.mu.Unlock()
 
 	s.log.Infof("connection from %s: host=%s protocol=%d state=%d legacy=%v",

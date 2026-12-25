@@ -65,12 +65,22 @@ export function GetSettings() {
 }
 
 /**
+ * GetStats returns the current local connection and tunnel statistics.
+ * @returns {$CancellablePromise<app$0.Stats>}
+ */
+export function GetStats() {
+    return $Call.ByID(3510592496).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType3($result);
+    }));
+}
+
+/**
  * GetStatus returns the current proxy status.
  * @returns {$CancellablePromise<app$0.Status>}
  */
 export function GetStatus() {
     return $Call.ByID(3923292611).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType3($result);
+        return $$createType4($result);
     }));
 }
 
@@ -121,7 +131,7 @@ export function Retry() {
  */
 export function RunDoctor(domain) {
     return $Call.ByID(2183604835, domain).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType4($result);
+        return $$createType5($result);
     }));
 }
 
@@ -156,5 +166,6 @@ export function SetOverrides(ov) {
 const $$createType0 = logging$0.Entry.createFrom;
 const $$createType1 = $Create.Array($$createType0);
 const $$createType2 = settings$0.Settings.createFrom;
-const $$createType3 = app$0.Status.createFrom;
-const $$createType4 = doctor$0.Result.createFrom;
+const $$createType3 = app$0.Stats.createFrom;
+const $$createType4 = app$0.Status.createFrom;
+const $$createType5 = doctor$0.Result.createFrom;

@@ -9,6 +9,7 @@ require (
 	github.com/go-gost/x v0.34.6
 	github.com/miekg/dns v1.1.74
 	github.com/wailsapp/wails/v3 v3.2.0
+	github.com/xtaci/kcp-go/v5 v5.7.13
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 )
@@ -70,7 +71,6 @@ require (
 	github.com/tklauser/go-sysconf v0.4.0 // indirect
 	github.com/tklauser/numcpus v0.12.0 // indirect
 	github.com/vishvananda/netns v0.0.5 // indirect
-	github.com/xtaci/kcp-go/v5 v5.7.13 // indirect
 	github.com/xtaci/smux v1.5.63 // indirect
 	github.com/xtaci/tcpraw v1.2.32 // indirect
 	github.com/xtaci/xlib-go v1.0.9 // indirect

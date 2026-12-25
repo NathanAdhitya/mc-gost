@@ -20,6 +20,10 @@ type streamConn struct {
 
 func (c *streamConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.entry.downBytes.Add(uint64(n))
+		c.manager.downBytes.Add(uint64(n))
+	}
 	if err != nil && !benignStreamError(err) {
 		c.manager.taint(c.entry, "read", err)
 	}
@@ -28,6 +32,10 @@ func (c *streamConn) Read(p []byte) (int, error) {
 
 func (c *streamConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.entry.upBytes.Add(uint64(n))
+		c.manager.upBytes.Add(uint64(n))
+	}
 	if err != nil && !benignStreamError(err) {
 		c.manager.taint(c.entry, "write", err)
 	}
@@ -37,6 +45,8 @@ func (c *streamConn) Write(p []byte) (int, error) {
 func (c *streamConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closeErr = c.Conn.Close()
+		c.entry.activeStreams.Add(-1)
+		c.manager.activeStreams.Add(-1)
 		c.manager.release(c.entry)
 	})
 	return c.closeErr
