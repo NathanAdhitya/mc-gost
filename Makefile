@@ -1,4 +1,4 @@
-WAILS3 := go run github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+WAILS3 := go run -tags purego,production github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
 VERSION ?= dev
 
 .PHONY: all bindings frontend test race vet build-linux build-windows clean
