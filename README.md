@@ -23,7 +23,7 @@ proxy running; closing the window quits it.
 
 ```bash
 npm --prefix frontend ci
-go run github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0 generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
+go run github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0 generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
 npm --prefix frontend run build
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \

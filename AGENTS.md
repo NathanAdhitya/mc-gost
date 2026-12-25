@@ -76,8 +76,8 @@ Use these exact major/minor lines unless a deliberate upgrade is made:
 
 ```text
 Go                    1.27.x
-Wails                 v3.1.0 (CLI and framework pinned exactly)
-go-gost/x             v0.28.1
+Wails                 v3.2.0 (CLI and framework pinned exactly)
+go-gost/x             v0.34.6
 go-gost/core          v0.6.1
 golang.org/x/net      current pinned release
 ```

@@ -29,7 +29,7 @@ jobs:
         run: npm ci --prefix frontend
 
       - name: Generate Wails bindings
-        run: go run -tags purego,production github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0 generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
+        run: go run -tags purego,production github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0 generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
 
       - name: Build frontend
         run: npm --prefix frontend run build

@@ -3,7 +3,7 @@
 Status: proposed v1 design
 Date: 2026-12-14
 Targets: Linux amd64/arm64, Windows amd64/arm64
-UI: Wails v3.1.0
+UI: Wails v3.2.0
 Transport: GOST `forward` over KCP
 Proxy protocol: HAProxy PROXY v2 (external upstream contract)
 
@@ -626,7 +626,7 @@ E2E must prove:
 
 ### 9.1 Client
 
-Use `github.com/go-gost/x v0.28.1` and `github.com/go-gost/core v0.6.1`.
+Use `github.com/go-gost/x v0.34.6` and `github.com/go-gost/core v0.6.1`.
 
 Construction:
 
@@ -1143,7 +1143,7 @@ No macOS artifacts.
 
 1. Ubuntu 24.04 runner.
 2. Setup Go 1.27.x, Node, npm cache, Go module cache.
-3. Install Wails CLI v3.1.0.
+3. Install Wails CLI v3.2.0.
 4. `npm ci`, `npm run build`, `wails3 generate bindings`.
 5. `go test ./internal/... ./e2e/...`.
 6. `go test -race ./internal/...`.
@@ -1169,7 +1169,7 @@ No macOS artifacts.
 
 ### 14.3 Wails build notes
 
-- Pin CLI and framework exactly `v3.1.0`.
+- Pin CLI and framework exactly `v3.2.0`.
 - Build frontend once; avoid rebuilding six times.
 - Windows build uses `-H windowsgui` and generated `.syso` resources.
 - Linux build uses GTK4 + WebKitGTK 6.0 only. Do not add a GTK3 build target.
@@ -1207,7 +1207,7 @@ Realistic estimate: 5-6 weeks for one experienced developer.
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Wails purego is experimental | Build/runtime breakage | Pin v3.1.0; spike; keep cgo/Docker fallback; Linux launch smoke |
+| Wails purego is experimental | Build/runtime breakage | Pin v3.2.0; spike; keep cgo/Docker fallback; Linux launch smoke |
 | Linux GTK/WebKit runtime variance | App fails to start | GTK4 baseline; document requirements; no GTK3 fallback |
 | KCP UDP blocked/throttled | “Server offline” on some networks | Document; transport interface for future TLS/WS fallback |
 | KCP NAT rebinding | Active sessions drop | Tracked sockets; recreate session; log; soak test |
