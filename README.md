@@ -232,6 +232,23 @@ Release targets are Linux amd64/arm64 and Windows amd64/arm64. macOS is not a
 release target. Windows binaries are unsigned for the first release, so
 SmartScreen may warn on first launch; verify the published SHA-256 checksums.
 
+### Releasing
+
+Releases are built and published by GitHub Actions from semver tags. Push a
+tag to start a release:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+`.github/workflows/release.yml` validates the tag, runs the full CI gate on the
+tagged commit (unit/E2E/race tests, vet, staticcheck, govulncheck, and fuzz
+smoke), cross-compiles the four plain executables, packages them with SHA-256
+checksums, and publishes a GitHub Release with the archives and `checksums.txt`.
+Tags with a suffix such as `v0.1.0-rc.1` are published as prereleases.
+Re-running the workflow updates the existing release.
+
 ### Doctor
 
 ```bash

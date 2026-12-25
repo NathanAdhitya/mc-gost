@@ -5,86 +5,107 @@ on:
     tags:
       - 'v*'
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: Release plain binaries
-    runs-on: ubuntu-26.04
+  validate-tag:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.x'
-          cache: true
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '26'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Install Wails CLI
-        run: go install -tags purego,production github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0
-
-      - name: Frontend dependencies
-        run: npm ci --prefix frontend
-
-      - name: Generate bindings and frontend
-        run: |
-          "$(go env GOPATH)/bin/wails3" generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
-          npm --prefix frontend run build
-
-      - name: Tests
-        run: |
-          go test ./internal/... ./e2e/... ./cmd/proxyprotov2udp-to-tcp
-          go test -race ./internal/... ./cmd/proxyprotov2udp-to-tcp
-          CGO_ENABLED=0 go vet -tags purego,production ./...
-
-      - name: Cross-compile
+      - name: Check semver tag
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          mkdir -p dist
-          for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
-            GOOS=${target%/*}
-            GOARCH=${target#*/}
-            out="dist/mc-gost-${GOOS}-${GOARCH}"
-            ldflags="-s -w -X main.version=${GITHUB_REF_NAME}"
-            if [ "$GOOS" = "windows" ]; then
-              out="$out.exe"
-              ldflags="$ldflags -H windowsgui"
-            fi
-            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-              go build -tags purego,production -trimpath -ldflags="$ldflags" \
-              -o "$out" ./cmd/mc-gost
-          done
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
+            echo "::error::Release tags must be semver like v1.2.3 or v1.2.3-rc.1 (got: $TAG)"
+            exit 1
+          fi
 
-      - name: Package
+  ci:
+    name: CI gate
+    needs: validate-tag
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ github.ref_name }}
+    permissions:
+      contents: read
+
+  publish:
+    name: Publish GitHub release
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: mc-gost-release
+          path: dist
+
+      - name: Verify release artifacts
         run: |
           set -euo pipefail
           cd dist
-          cp ../README.md .
-          cp ../LICENSE .
-          tar -czf mc-gost-linux-amd64.tar.gz mc-gost-linux-amd64 README.md LICENSE
-          tar -czf mc-gost-linux-arm64.tar.gz mc-gost-linux-arm64 README.md LICENSE
-          zip -q mc-gost-windows-amd64.zip mc-gost-windows-amd64.exe README.md LICENSE
-          zip -q mc-gost-windows-arm64.zip mc-gost-windows-arm64.exe README.md LICENSE
-          sha256sum mc-gost-linux-amd64.tar.gz mc-gost-linux-arm64.tar.gz \
-            mc-gost-windows-amd64.zip mc-gost-windows-arm64.zip > checksums.txt
+          expected=$'checksums.txt\nmc-gost-linux-amd64.tar.gz\nmc-gost-linux-arm64.tar.gz\nmc-gost-windows-amd64.zip\nmc-gost-windows-arm64.zip'
+          actual="$(find . -maxdepth 1 -type f -printf '%f\n' | sort)"
+          if [ "$actual" != "$expected" ]; then
+            echo "unexpected release bundle contents:" >&2
+            printf '%s\n' "$actual" >&2
+            exit 1
+          fi
+          sha256sum -c checksums.txt
+          for archive in *.tar.gz; do
+            tar -tzf "$archive" >/dev/null
+          done
+          for archive in *.zip; do
+            unzip -tq "$archive" >/dev/null
+          done
 
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<'EOF'
+          Plain executables only. No installers, no macOS artifacts.
+
+          - `mc-gost-linux-amd64.tar.gz`
+          - `mc-gost-linux-arm64.tar.gz`
+          - `mc-gost-windows-amd64.zip`
+          - `mc-gost-windows-arm64.zip`
+          - `checksums.txt`
+
+          Linux requires GTK4 and WebKitGTK 6.0. Windows requires the WebView2
+          runtime. Windows binaries are unsigned, so SmartScreen may warn on
+          first launch. Verify the SHA-256 checksums before running.
+          EOF
+          files=(
             dist/mc-gost-linux-amd64.tar.gz
             dist/mc-gost-linux-arm64.tar.gz
             dist/mc-gost-windows-amd64.zip
             dist/mc-gost-windows-arm64.zip
             dist/checksums.txt
-          body: |
-            Plain executables only. No installers, no macOS artifacts.
-
-            Windows binaries are unsigned for this release, so SmartScreen may
-            warn on first launch. Verify the SHA-256 checksums before running.
+          )
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" --notes-file "$PWD/release-notes.md"
+          else
+            args=(--verify-tag --title "$TAG" --notes-file "$PWD/release-notes.md")
+            case "$TAG" in
+              *-*) args+=(--prerelease) ;;
+            esac
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${args[@]}" "${files[@]}"
+          fi

@@ -2,24 +2,43 @@ name: ci
 
 on:
   push:
+    branches:
+      - '**'
   pull_request:
+  workflow_call:
+    inputs:
+      version:
+        description: Version string embedded as main.version in built binaries
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   test-build:
     name: Test and package
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-go@v5
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.27.x'
           cache: true
 
-      - uses: actions/setup-node@v4
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
@@ -58,7 +77,24 @@ jobs:
           go test ./internal/discovery -run '^$' -fuzz FuzzValidateConfigURL -fuzztime 30s
           go test ./internal/config -run '^$' -fuzz FuzzParse -fuzztime 30s
 
+      - name: Resolve build version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_VERSION" ]; then
+            version="$INPUT_VERSION"
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="dev-${GITHUB_SHA::7}"
+          fi
+          printf 'value=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
       - name: Cross-compile release binaries
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -66,7 +102,7 @@ jobs:
             GOOS=${target%/*}
             GOARCH=${target#*/}
             out="dist/mc-gost-${GOOS}-${GOARCH}"
-            ldflags="-s -w -X main.version=${GITHUB_REF_NAME:-dev}"
+            ldflags="-s -w -X main.version=${VERSION}"
             if [ "$GOOS" = "windows" ]; then
               out="$out.exe"
               ldflags="$ldflags -H windowsgui"
@@ -76,34 +112,43 @@ jobs:
               -o "$out" ./cmd/mc-gost
           done
 
+      - name: Smoke test Linux binary
+        run: |
+          set -euo pipefail
+          set +e
+          output="$(./dist/mc-gost-linux-amd64 doctor 2>&1)"
+          status=$?
+          set -e
+          if [ "$status" -ne 2 ]; then
+            echo "expected doctor usage exit code 2, got $status" >&2
+            printf '%s\n' "$output" >&2
+            exit 1
+          fi
+          printf '%s\n' "$output" | grep -qx 'usage: mc-gost doctor <game-hostname>'
+
       - name: Package plain binaries
         run: |
           set -euo pipefail
           cd dist
-          cp ../README.md .
-          cp ../LICENSE .
+          cp ../README.md ../LICENSE .
           tar -czf mc-gost-linux-amd64.tar.gz mc-gost-linux-amd64 README.md LICENSE
           tar -czf mc-gost-linux-arm64.tar.gz mc-gost-linux-arm64 README.md LICENSE
           zip -q mc-gost-windows-amd64.zip mc-gost-windows-amd64.exe README.md LICENSE
           zip -q mc-gost-windows-arm64.zip mc-gost-windows-arm64.exe README.md LICENSE
           sha256sum mc-gost-linux-amd64.tar.gz mc-gost-linux-arm64.tar.gz \
             mc-gost-windows-amd64.zip mc-gost-windows-arm64.zip > checksums.txt
+          sha256sum -c checksums.txt
           cat checksums.txt
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mc-gost-release
-          path: dist/mc-gost-*.tar.gz
+          path: |
+            dist/mc-gost-linux-amd64.tar.gz
+            dist/mc-gost-linux-arm64.tar.gz
+            dist/mc-gost-windows-amd64.zip
+            dist/mc-gost-windows-arm64.zip
+            dist/checksums.txt
           if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mc-gost-release-windows
-          path: dist/mc-gost-*.zip
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mc-gost-checksums
-          path: dist/checksums.txt
-          if-no-files-found: error
+          retention-days: 14
