@@ -12,6 +12,11 @@ This is mostly an attempt at solving crappy performance when playing Minecraft w
 
 Minecraft mostly relies on TCP. When a packet is lost, [everything else behind it gets practically shut down](https://en.wikipedia.org/wiki/Head-of-line_blocking) until it's redelivered. This leads to ping spikes (1000ms+) that ruins the game (usually seen as rubberbanding, dying instantly to a mob, etc.), when on a normal day you can get about 30-60ms to the server without issue.
 
+Here's a comparison between regular TCP and tunneling it through KCP on lossy links.
+<img width="1024" height="512" alt="rtt-p95" src="https://github.com/user-attachments/assets/ad457190-0f38-4c55-a28c-5c86d3727302" />
+
+
+
 ## Player Guide
 
 ### Quick Start
