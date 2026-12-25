@@ -100,6 +100,99 @@ Example config:
 only `mtu`, `sndwnd`, `rcvwnd`, `nodelay`, `interval`, `resend`, `nc`,
 `acknodelay`, and `dscp`, and those values are clamped.
 
+## Server setup (Docker)
+
+The server runs GOST v3.x with a KCP listener and a `forward` handler. The
+forwarder target is fixed; the upstream must accept PROXY protocol v2 from the
+GOST host.
+
+`config.yaml`:
+
+```yaml
+services:
+  - name: mc-tunnel
+    addr: ":8443"
+    handler:
+      type: forward
+      metadata:
+        proxyProtocol: 2
+    listener:
+      type: kcp
+      metadata:
+        kcp.config:
+          key: "REPLACE_WITH_RANDOM_KEY"
+          crypt: aes
+          mode: fast
+          mtu: 1350
+          sndwnd: 1024
+          rcvwnd: 1024
+          datashard: 10
+          parityshard: 3
+          dscp: 0
+          nocomp: false
+          nodelay: 0
+          interval: 30
+          resend: 2
+          nc: 1
+          acknodelay: false
+          smuxver: 1
+          sockbuf: 1048576
+          smuxbuf: 1048576
+          streambuf: 524288
+          keepalive: 10
+        kcp.key: "REPLACE_WITH_RANDOM_KEY"
+        kcp.crypt: aes
+        kcp.mode: fast
+        kcp.keepalive: 10
+        kcp.interval: 30
+        kcp.mtu: 1350
+        kcp.rcvwnd: 1024
+        kcp.sndwnd: 1024
+        kcp.smuxver: 1
+        kcp.smuxbuf: 1048576
+        kcp.streambuf: 524288
+        kcp.nocomp: false
+    forwarder:
+      nodes:
+        - name: minecraft
+          addr: 10.0.0.10:25565
+    climiter: mc-conn
+    rlimiter: mc-rate
+
+climiters:
+  - name: mc-conn
+    limits:
+      - "$ 1000"
+      - "$$ 20"
+
+rlimiters:
+  - name: mc-rate
+    limits:
+      - "$ 200"
+      - "$$ 5"
+```
+
+Set the KCP `key` in both layers, the same KCP values in the JSON config
+served over HTTPS, and `forwarder.nodes[0].addr` to the real Minecraft server.
+
+Run it with UDP 8443 published:
+
+```bash
+docker run -d --name gost-mc --restart unless-stopped \
+  -p 8443:8443/udp \
+  -v "$PWD/config.yaml:/etc/gost/config.yaml:ro" \
+  gogost/gost:3.3.3 -C /etc/gost/config.yaml
+```
+
+Also:
+
+- Open UDP 8443 in the host firewall and rate-limit UDP; the KCP key is not
+  authentication.
+- Restrict the Minecraft server port to the GOST container's source address so
+  PROXY v2 source addresses cannot be spoofed.
+- If you change the key or other KCP values, update both `kcp.config` and the
+  flat `kcp.*` fields to match.
+
 ## Doctor
 
 ```bash
