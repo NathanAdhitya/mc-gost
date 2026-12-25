@@ -2,6 +2,8 @@ module mc-gost
 
 go 1.27.4
 
+toolchain go1.27.5
+
 require (
 	github.com/go-gost/core v0.6.1
 	github.com/go-gost/x v0.28.1
