@@ -1,16 +1,25 @@
 # mc-gost
 
-mc-gost is a desktop Minecraft Java reverse proxy. It listens on
-`127.0.0.1:25565`, reads the Minecraft handshake to find the requested
-hostname, discovers a small JSON config through DNS TXT + HTTPS, and forwards
-the raw TCP stream through a GOST `forward` connector over KCP. The server-side
-GOST forwarder sends HAProxy PROXY protocol v2 to the real Minecraft server.
+mc-gost is a performance-enhancing local Minecraft Java Edition reverse proxy built on top of [GOST](https://github.com/go-gost/gost). Minecraft TCP packets (mostly version agnostic, tested with vanilla 26.4) is tunneled through the [KCP](https://github.com/skywind3000/kcp/blob/master/README.en.md) protocol to minimize "lag" under lossy network connections.
 
-The only transport is GOST `forward` over KCP. The client never chooses the
-server-side target. The KCP key is public; it obfuscates traffic and is not
-authentication.
+## Why?
 
-## Requirements
+This is mostly an attempt at solving crappy performance when playing Minecraft when:
+1. You're on spotty mobile data
+2. You're on spotty WiFi
+3. You live in a different country than the Minecraft server
+4. You have high ping/jitter/packet loss to the destination Minecraft server.
+
+Minecraft mostly relies on TCP. When a packet is lost, [everything else behind it gets practically shut down](https://en.wikipedia.org/wiki/Head-of-line_blocking) until it's redelivered. This leads to ping spikes (1000ms+) that ruins the game (usually seen as rubberbanding, dying instantly to a mob, etc.), when on a normal day you can get about 30-60ms to the server without issue.
+
+## Player Guide
+
+### Quick Start
+1. Download the mc-gost binary according to your OS.
+2. Find your multiplayer server's guide to connecting through this app.
+3. Run the binary/.exe. Keep it open in the background. If you close it, the reverse proxy dies with it.
+
+### Requirements
 
 - Linux: GTK4 and WebKitGTK 6.0 at runtime. GTK3 is not supported.
 - Windows: WebView2 runtime (normally preinstalled on Windows 10/11).
@@ -19,48 +28,19 @@ authentication.
 There is no installer, no auto-start, and no tray icon. Minimizing keeps the
 proxy running; closing the window quits it.
 
-## Build
+## Server Admin Guide
+To allow players to connect with mc-gost, you need 4 components:
+- A server/VM/container running GOST itself (to accept KCP connections and forward them to Minecraft TCP + optional PROXY Protocol v2)
+- A backend Minecraft/Bungee/Velocity/mc-router instance that can accept the Minecraft TCP connection + optional PROXY Protocol v2
+- Ability to add a DNS TXT record to inform where the app needs to fetch the config file.
+- A static file host within the same domain containing the config.json.
 
-```bash
-npm --prefix frontend ci
-go run github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0 generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
-npm --prefix frontend run build
-
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -tags purego,production -trimpath -o bin/mc-gost ./cmd/mc-gost
-
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
-  go build -tags purego,production -trimpath -ldflags="-H windowsgui" \
-  -o bin/mc-gost.exe ./cmd/mc-gost
-```
-
-The frontend build copies static files and generated bindings into
-`internal/ui/assets`, which is embedded in the executable. `go build` alone
-works after that copy; the Wails CLI is only needed when Go service signatures
-change.
-
-Release targets are Linux amd64/arm64 and Windows amd64/arm64. macOS is not a
-release target. Windows binaries are unsigned for the first release, so
-SmartScreen may warn on first launch; verify the published SHA-256 checksums.
-
-## Run
-
-1. Start mc-gost. It binds `127.0.0.1:25565` and shows "Waiting".
-2. Connect Minecraft to the published subdomain.
-3. The first status ping may show `mc-gost: connecting...` while discovery runs.
-4. Status pings are throttled; login and transfer connections are not.
-5. The Stats panel shows live payload and KCP wire throughput, retransmits, and
-   cached tunnel sessions. Counters are local only and are never sent anywhere.
-
-If the listener port is busy, change it in Settings and save. The app keeps the
-window open and shows the bind error.
-
-## DNS and config contract
+### DNS and Configuration contract
 
 ```text
-*.mc.example.com.     60 IN A    127.0.0.1
-mc.example.com.       60 IN TXT  "gost=https://config.example.com/mc-gost/config.json;"
-config.example.com.   60 IN A    203.0.113.10   ; must be public
+*.mc-tun.example.com.     60 IN A    127.0.0.1
+*.mc-tun.example.com.     60 IN TXT  "gost=https://config.example.com/mc-gost/config.json;"
+config.example.com.       60 IN A    203.0.113.10   ; must be public
 ```
 
 - TXT contains only `gost=https://...;`. It never contains the config or key.
@@ -69,9 +49,9 @@ config.example.com.   60 IN A    203.0.113.10   ; must be public
   every hop.
 - The config host and tunnel endpoint must resolve to public addresses. Do not
   put them under a wildcard A record that points at `127.0.0.1`.
-- Game hosts are A-only. SRV is unsupported for v1.
+- Game hosts are A-only.
 
-Example config:
+Example config.json:
 
 ```json
 {
@@ -79,20 +59,16 @@ Example config:
   "host": "tunnel.example.com",
   "port": 8443,
   "crypt": "aes",
-  "key": "shared-kcp-key",
+  "key": "change-me",
   "datashard": 10,
   "parityshard": 3,
-  "nocomp": false,
-  "smuxver": 1,
-  "mode": "fast",
+  "nocomp": true,
+  "smuxver": 2,
+  "mode": "fast2",
   "mtu": 1350,
   "sndwnd": 1024,
   "rcvwnd": 1024,
-  "nodelay": 0,
-  "interval": 30,
-  "resend": 2,
-  "nc": 1,
-  "acknodelay": false,
+  "acknodelay": true,
   "dscp": 0
 }
 ```
@@ -102,15 +78,23 @@ Example config:
 only `mtu`, `sndwnd`, `rcvwnd`, `nodelay`, `interval`, `resend`, `nc`,
 `acknodelay`, and `dscp`, and those values are clamped.
 
-## Server setup (Docker)
+### GOST on the Server
 
-The server runs GOST v3.x with a KCP listener and a `forward` handler. The
-forwarder target is fixed; the upstream must accept PROXY protocol v2 from the
-GOST host.
+Example compose.yml:
+```yml
+services:
+  app:
+    image: gogost/gost:3.3.3
+    ports:
+      - "8443:8443/udp"
+    volumes:
+      - ./conf:/etc/gost:ro,z
+    restart: unless-stopped
+    command: "-C /etc/gost/config.yaml"
+```
 
-`config.yaml`:
-
-```yaml
+Example config.yaml (inside ./conf/config.yaml relative to compose.yml):
+```yml
 services:
   - name: mc-tunnel
     addr: ":8443"
@@ -121,43 +105,26 @@ services:
     listener:
       type: kcp
       metadata:
-        kcp.config:
-          key: "REPLACE_WITH_RANDOM_KEY"
-          crypt: aes
-          mode: fast
-          mtu: 1350
-          sndwnd: 1024
-          rcvwnd: 1024
-          datashard: 10
-          parityshard: 3
-          dscp: 0
-          nocomp: false
-          nodelay: 0
-          interval: 30
-          resend: 2
-          nc: 1
-          acknodelay: false
-          smuxver: 1
-          sockbuf: 1048576
-          smuxbuf: 1048576
-          streambuf: 524288
-          keepalive: 10
-        kcp.key: "REPLACE_WITH_RANDOM_KEY"
+        kcp.key: "change-me"
         kcp.crypt: aes
-        kcp.mode: fast
-        kcp.keepalive: 10
-        kcp.interval: 30
+        kcp.mode: fast2
         kcp.mtu: 1350
-        kcp.rcvwnd: 1024
         kcp.sndwnd: 1024
-        kcp.smuxver: 1
+        kcp.rcvwnd: 1024
+        kcp.datashard: 10
+        kcp.parityshard: 3
+        kcp.dscp: 0
+        kcp.nocomp: true
+        kcp.acknodelay: true
+        kcp.smuxver: 2
+        kcp.sockbuf: 1048576
         kcp.smuxbuf: 1048576
         kcp.streambuf: 524288
-        kcp.nocomp: false
+        kcp.keepalive: 10
     forwarder:
       nodes:
         - name: minecraft
-          addr: 10.0.0.10:25565
+          addr: 192.168.41.251:25565 # change with your backend IP:Port
     climiter: mc-conn
     rlimiter: mc-rate
 
@@ -174,26 +141,7 @@ rlimiters:
       - "$$ 5"
 ```
 
-Set the KCP `key` in both layers, the same KCP values in the JSON config
-served over HTTPS, and `forwarder.nodes[0].addr` to the real Minecraft server.
-
-Run it with UDP 8443 published:
-
-```bash
-docker run -d --name gost-mc --restart unless-stopped \
-  -p 8443:8443/udp \
-  -v "$PWD/config.yaml:/etc/gost/config.yaml:ro" \
-  gogost/gost:3.3.3 -C /etc/gost/config.yaml
-```
-
-Also:
-
-- Open UDP 8443 in the host firewall and rate-limit UDP; the KCP key is not
-  authentication.
-- Restrict the Minecraft server port to the GOST container's source address so
-  PROXY v2 source addresses cannot be spoofed.
-- If you change the key or other KCP values, update both `kcp.config` and the
-  flat `kcp.*` fields to match.
+These examples assume that your backend server accepts PROXY Protocol v2 UDP. If it does not, then add the next component.
 
 ### PROXY v2 UDP-to-TCP companion app
 
@@ -246,7 +194,40 @@ CGO_ENABLED=0 go build -trimpath -o bin/proxyprotov2udp-to-tcp \
 The container image is built for `linux/amd64` and `linux/arm64` by
 `.github/workflows/container.yml` and published to GHCR.
 
-## Doctor
+
+## Developer Guide
+
+### Inner Workings TL;DR
+It listens on `127.0.0.1:25565`, reads the Minecraft handshake to find the requested
+hostname, discovers a small JSON config through DNS TXT + HTTPS, and forwards
+the raw TCP stream through a GOST `forward` connector over KCP. The server-side
+GOST forwarder sends HAProxy PROXY protocol v2 to the real Minecraft server.
+
+### Build
+
+```bash
+npm --prefix frontend ci
+go run github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0 generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
+npm --prefix frontend run build
+
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -tags purego,production -trimpath -o bin/mc-gost ./cmd/mc-gost
+
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+  go build -tags purego,production -trimpath -ldflags="-H windowsgui" \
+  -o bin/mc-gost.exe ./cmd/mc-gost
+```
+
+The frontend build copies static files and generated bindings into
+`internal/ui/assets`, which is embedded in the executable. `go build` alone
+works after that copy; the Wails CLI is only needed when Go service signatures
+change.
+
+Release targets are Linux amd64/arm64 and Windows amd64/arm64. macOS is not a
+release target. Windows binaries are unsigned for the first release, so
+SmartScreen may warn on first launch; verify the published SHA-256 checksums.
+
+### Doctor
 
 ```bash
 mc-gost doctor mc.example.com
@@ -261,7 +242,7 @@ On Windows the release binary uses the GUI subsystem. The `doctor` command
 attaches to the launching console automatically; if no console is available,
 use the Doctor panel in the app.
 
-## Security notes
+### Security notes
 
 - The config is trusted only because it arrives over verified HTTPS from the
   same registrable domain as the game hostname.
@@ -275,7 +256,7 @@ use the Doctor panel in the app.
   key does not prevent unauthorized use. KCP over UDP is inherently exposed to
   DDoS; rate-limit UDP and monitor bandwidth and session counts at the server.
 
-## Tests
+### Tests
 
 ```bash
 go test ./internal/... ./e2e/... ./cmd/proxyprotov2udp-to-tcp
@@ -286,7 +267,7 @@ go vet ./...
 E2E tests are self-contained: real DNS packets, a TLS config server, a GOST
 `forward` + `kcp` fixture, PROXY v2 assertions, and mock Minecraft clients.
 
-## Performance harness
+### Performance harness
 
 `perf/` contains a self-hosted, Podman-based network performance harness. It
 compares Cubic TCP, BBR TCP, and the real mc-gost/GOST KCP path under editable
