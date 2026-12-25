@@ -193,6 +193,57 @@ Also:
 - If you change the key or other KCP values, update both `kcp.config` and the
   flat `kcp.*` fields to match.
 
+### PROXY v2 UDP-to-TCP companion app
+
+GOST's KCP listener uses UDP addresses, so its `forward` handler emits PROXY v2
+headers with `DGRAM` transport addresses. TCP-only consumers such as mc-router
+may reject those or fail to write their own downstream PROXY header.
+
+`proxyprotov2udp-to-tcp` is a tiny companion TCP proxy that accepts GOST's
+PROXY v2 header, rewrites the transport byte from UDP (`DGRAM`) to TCP
+(`STREAM`) while preserving the address block, and forwards the stream.
+
+It listens on TCP `:25565` and accepts exactly two flags:
+
+- `--forward-to <host[:port]>`: target such as mc-router. Port defaults to
+  `25565`.
+- `--accept-from <ip-or-cidr>[,<ip-or-cidr>...]`: required source allowlist
+  for incoming connections from GOST. A bare IP is treated as a `/32` or
+  `/128`.
+
+```bash
+docker run -d --name proxyprotov2udp-to-tcp --restart unless-stopped \
+  -p 25565:25565 \
+  ghcr.io/nathanadhitya/proxyprotov2udp-to-tcp:latest \
+  --forward-to 192.168.20.1 \
+  --accept-from 192.168.100.0/24,192.168.99.3/32,192.168.88.1
+```
+
+Point GOST's forwarder node at this proxy instead of the backend:
+
+```yaml
+    forwarder:
+      nodes:
+        - name: minecraft
+          addr: "proxyprotov2udp-to-tcp:25565"
+```
+
+Keep mc-router's `-receive-proxy-protocol` and `-use-proxy-protocol` enabled.
+If `-trusted-proxies` is used on mc-router, allow the proxy container/host, as
+it is now the direct TCP peer. Keep the listener on a private Docker network or
+restrict `--accept-from`; do not expose it publicly, because anyone who can
+connect can supply a PROXY header.
+
+Build locally with:
+
+```bash
+CGO_ENABLED=0 go build -trimpath -o bin/proxyprotov2udp-to-tcp \
+  ./cmd/proxyprotov2udp-to-tcp
+```
+
+The container image is built for `linux/amd64` and `linux/arm64` by
+`.github/workflows/container.yml` and published to GHCR.
+
 ## Doctor
 
 ```bash
@@ -225,8 +276,8 @@ use the Doctor panel in the app.
 ## Tests
 
 ```bash
-go test ./internal/... ./e2e/...
-go test -race ./internal/...
+go test ./internal/... ./e2e/... ./cmd/proxyprotov2udp-to-tcp
+go test -race ./internal/... ./cmd/proxyprotov2udp-to-tcp
 go vet ./...
 ```
 

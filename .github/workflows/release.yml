@@ -39,8 +39,8 @@ jobs:
 
       - name: Tests
         run: |
-          go test ./internal/... ./e2e/...
-          go test -race ./internal/...
+          go test ./internal/... ./e2e/... ./cmd/proxyprotov2udp-to-tcp
+          go test -race ./internal/... ./cmd/proxyprotov2udp-to-tcp
           CGO_ENABLED=0 go vet -tags purego,production ./...
 
       - name: Cross-compile
