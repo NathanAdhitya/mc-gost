@@ -1,6 +1,6 @@
 # mc-gost
 
-mc-gost is a performance-enhancing local Minecraft Java Edition reverse proxy built on top of [GOST](https://github.com/go-gost/gost). Minecraft TCP packets (mostly version agnostic, tested with vanilla 26.4) is tunneled through the [KCP](https://github.com/skywind3000/kcp/blob/master/README.en.md) protocol to minimize "lag" under lossy network connections.
+mc-gost is a performance-enhancing local Minecraft Java Edition reverse proxy built on top of [GOST](https://github.com/go-gost/gost). Minecraft TCP packets (mostly version agnostic, tested with vanilla 26.4) is tunneled through the [KCP](https://github.com/skywind3000/kcp/blob/master/README.en.md) protocol to minimize "lag" under lossy network connections. KCP trades off bandwidth for lower latency by sending redundant packets and having a more aggressive resend timer. Leading to an overall lower perceived latency on a lossy network compared to TCP.
 
 ## Why?
 
