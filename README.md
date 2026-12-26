@@ -1,6 +1,6 @@
 # mc-gost
 
-mc-gost is a performance-enhancing local Minecraft Java Edition reverse proxy built on top of [GOST](https://github.com/go-gost/gost). Minecraft TCP packets (mostly version agnostic, tested with vanilla 26.4) is tunneled through the [KCP](https://github.com/skywind3000/kcp/blob/master/README.en.md) protocol to minimize "lag" under lossy network connections. KCP trades off bandwidth for lower latency by sending redundant packets and having a more aggressive resend timer. Leading to an overall lower perceived latency on a lossy network compared to TCP.
+mc-gost is a performance-enhancing local Minecraft Java Edition proxy built on top of [GOST](https://github.com/go-gost/gost). Minecraft TCP packets (mostly version agnostic, tested with vanilla 26.4) is tunneled through the [KCP](https://github.com/skywind3000/kcp/blob/master/README.en.md) protocol to minimize "lag" under lossy network connections. KCP trades off bandwidth for lower latency by sending redundant packets and having a more aggressive resend timer. Leading to an overall lower perceived latency/less ping spikes on a lossy network compared to TCP.
 
 ## Why?
 
@@ -12,17 +12,18 @@ This is mostly an attempt at solving crappy performance when playing Minecraft w
 
 Minecraft mostly relies on TCP. When a packet is lost, [everything else behind it gets practically shut down](https://en.wikipedia.org/wiki/Head-of-line_blocking) until it's redelivered. This leads to ping spikes (1000ms+) that ruins the game (usually seen as rubberbanding, dying instantly to a mob, etc.), when on a normal day you can get about 30-60ms to the server without issue.
 
-Here's a comparison between regular TCP and tunneling it through KCP on lossy links.
+Here's a rough comparison between regular TCP and tunneling it through KCP on lossy links.
 <img width="1024" height="512" alt="rtt-p95" src="https://github.com/user-attachments/assets/ad457190-0f38-4c55-a28c-5c86d3727302" />
 
-
+Under the consideration that client connections should be made as simple as possible, most of the critical configuration (address, port, KCP parameters) are supplied by the server through DNS and HTTPS, with available client overrides on the app itself.
 
 ## Player Guide
 
 ### Quick Start
-1. Download the mc-gost binary according to your OS.
-2. Find your multiplayer server's guide to connecting through this app.
-3. Run the binary/.exe. Keep it open in the background. If you close it, the reverse proxy dies with it.
+1. Download the mc-gost binary according to your OS (download either on Modrinth or on GitHub Releases, verify checksums if you're paranoid).
+2. Run the binary/.exe. Keep it open in the background. If you close it, the reverse proxy dies with it.
+3. Find your multiplayer server's guide to connecting through this method.
+4. Connect to the server through Minecraft using the address your server operator provides. Your connection should be tunneled through the proxy (if the server supports it).
 
 ### Requirements
 
@@ -35,8 +36,8 @@ proxy running; closing the window quits it.
 
 ## Server Admin Guide
 To allow players to connect with mc-gost, you need 4 components:
-- A server/VM/container running GOST itself (to accept KCP connections and forward them to Minecraft TCP + optional PROXY Protocol v2)
-- A backend Minecraft/Bungee/Velocity/mc-router instance that can accept the Minecraft TCP connection + optional PROXY Protocol v2
+- Forwarder: a server/VM/container running GOST itself (to accept KCP connections and forward them to Minecraft TCP + optional PROXY Protocol v2)
+- Backend: a backend Minecraft/Bungee/Velocity/mc-router instance that can accept the Minecraft TCP connection + optional PROXY Protocol v2
 - Ability to add a DNS TXT record to inform where the app needs to fetch the config file.
 - A static file host within the same domain containing the config.json.
 
@@ -203,10 +204,12 @@ The container image is built for `linux/amd64` and `linux/arm64` by
 ## Developer Guide
 
 ### Inner Workings TL;DR
-It listens on `127.0.0.1:25565`, reads the Minecraft handshake to find the requested
-hostname, discovers a small JSON config through DNS TXT + HTTPS, and forwards
-the raw TCP stream through a GOST `forward` connector over KCP. The server-side
-GOST forwarder sends HAProxy PROXY protocol v2 to the real Minecraft server.
+1. When you open the app, it listens to 127.0.0.1:25565
+2. Minecraft client connects to 127.0.0.1:25565, app gets server name/domain from Minecraft handshake/
+3. Use the domain to discover DNS TXT + config from HTTPS.
+4. Create a new tunnel using the supplied config.
+5. Forward the TCP stream through the tunnel with GOST.
+6. Server-side GOST forwarder accepts the connection, translates it to TCP (and adds Proxy Protocol v2), and forwards it to the backend Minecraft server.
 
 ### Build
 
