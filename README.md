@@ -157,7 +157,9 @@ may reject those or fail to write their own downstream PROXY header.
 
 `proxyprotov2udp-to-tcp` is a tiny companion TCP proxy that accepts GOST's
 PROXY v2 header, rewrites the transport byte from UDP (`DGRAM`) to TCP
-(`STREAM`) while preserving the address block, and forwards the stream.
+(`STREAM`), preserves the address block, and forwards the stream. When the
+source address is IPv6, an IPv4-mapped IPv6 destination address is rewritten to
+the IPv6 unspecified address (`::`).
 
 It listens on TCP `:25565` and accepts exactly two flags:
 

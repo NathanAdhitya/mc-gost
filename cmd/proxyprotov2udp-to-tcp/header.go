@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 )
 
 var proxyV2Signature = [...]byte{
@@ -20,9 +21,10 @@ const (
 var errNotProxyV2 = errors.New("not a PROXY v2 header")
 
 // readProxyV2UDPHeader reads a PROXY v2 header and rewrites its transport
-// protocol from DGRAM (UDP) to STREAM (TCP). GOST emits plain PROXY v2 headers
-// without TLVs when forwarding from its KCP listener, so only the transport
-// nibble changes and the address block is preserved byte for byte.
+// protocol from DGRAM (UDP) to STREAM (TCP). When the source address is IPv6,
+// an IPv4-mapped IPv6 destination address (GOST turns the IPv6 wildcard local
+// address into IPv4zero) is rewritten to the IPv6 unspecified address. TLVs,
+// ports, and all other address bytes are preserved.
 func readProxyV2UDPHeader(r io.Reader) ([]byte, error) {
 	prefix := make([]byte, proxyV2FixedLen)
 	if _, err := io.ReadFull(r, prefix); err != nil {
@@ -72,5 +74,22 @@ func readProxyV2UDPHeader(r io.Reader) ([]byte, error) {
 	if _, err := io.ReadFull(r, header[proxyV2FixedLen:]); err != nil {
 		return nil, fmt.Errorf("read PROXY v2 address block: %w", err)
 	}
+	if family == 0x02 {
+		rewriteIPv6Destination(header[proxyV2FixedLen:])
+	}
 	return header, nil
+}
+
+// rewriteIPv6Destination turns an IPv4-mapped destination in an AF_INET6
+// header into the IPv6 unspecified address when the source itself is IPv6.
+func rewriteIPv6Destination(payload []byte) {
+	src, ok := netip.AddrFromSlice(payload[:16])
+	if !ok || !src.Is6() || src.Is4In6() {
+		return
+	}
+	dst, ok := netip.AddrFromSlice(payload[16:32])
+	if !ok || !dst.Is4In6() {
+		return
+	}
+	clear(payload[16:32])
 }

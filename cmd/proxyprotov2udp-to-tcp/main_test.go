@@ -147,11 +147,13 @@ func ipv4Payload() []byte {
 }
 
 func ipv6Payload() []byte {
+	return ipv6PayloadFor("2001:db8::1", "2001:db8::2")
+}
+
+func ipv6PayloadFor(src, dst string) []byte {
 	payload := make([]byte, 36)
-	src := net.ParseIP("2001:db8::1").To16()
-	dst := net.ParseIP("2001:db8::2").To16()
-	copy(payload[0:16], src)
-	copy(payload[16:32], dst)
+	copy(payload[0:16], net.ParseIP(src).To16())
+	copy(payload[16:32], net.ParseIP(dst).To16())
 	binary.BigEndian.PutUint16(payload[32:34], 12345)
 	binary.BigEndian.PutUint16(payload[34:36], 8443)
 	return payload
@@ -165,6 +167,16 @@ func TestReadProxyV2UDPHeader(t *testing.T) {
 	udpV6 := proxyHeaderV2(0x02, 0x02, ipv6Payload())
 	wantV6 := append([]byte(nil), udpV6...)
 	wantV6[13] = 0x21
+
+	mappedV6Dst := proxyHeaderV2(0x02, 0x02, ipv6PayloadFor("2001:db8::1", "::ffff:0.0.0.0"))
+	wantMappedV6Dst := proxyHeaderV2(0x02, 0x01, ipv6PayloadFor("2001:db8::1", "::"))
+
+	mappedV6OtherDst := proxyHeaderV2(0x02, 0x02, ipv6PayloadFor("2001:db8::1", "::ffff:192.0.2.1"))
+	wantMappedV6OtherDst := proxyHeaderV2(0x02, 0x01, ipv6PayloadFor("2001:db8::1", "::"))
+
+	mappedV6Src := proxyHeaderV2(0x02, 0x02, ipv6PayloadFor("::ffff:192.0.2.1", "::ffff:0.0.0.0"))
+	wantMappedV6Src := append([]byte(nil), mappedV6Src...)
+	wantMappedV6Src[13] = 0x21
 
 	tcpV4 := proxyHeaderV2(0x01, 0x01, ipv4Payload())
 
@@ -199,6 +211,9 @@ func TestReadProxyV2UDPHeader(t *testing.T) {
 	}{
 		{name: "udp v4 becomes tcp v4", input: udpV4, want: wantV4},
 		{name: "udp v6 becomes tcp v6", input: udpV6, want: wantV6},
+		{name: "v6 mapped v4 dst becomes v6 unspecified", input: mappedV6Dst, want: wantMappedV6Dst},
+		{name: "v6 mapped dst becomes v6 unspecified", input: mappedV6OtherDst, want: wantMappedV6OtherDst},
+		{name: "mapped v4 source keeps dst", input: mappedV6Src, want: wantMappedV6Src},
 		{name: "tcp v4 unchanged", input: tcpV4, want: tcpV4},
 		{name: "bad signature", input: badMagic, wantErr: true},
 		{name: "bad version", input: badVersion, wantErr: true},
