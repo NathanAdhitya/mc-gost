@@ -112,6 +112,62 @@ class BinaryInstallerTest {
     }
 
     @Test
+    void inspectReportsMissingWithoutDownloading() throws Exception {
+        byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
+        String sha = sha256(data);
+        BuildManifest manifest = manifest("v1.2.3", sha);
+        Path cache = tempDir.resolve("cache");
+        Path target = cache.resolve("mc-gost/v1.2.3/" + sha + "/mc-gost-headless-linux-amd64");
+        FakeDownloader mustNotRun =
+                new FakeDownloader(data, sha, new AssertionError("inspect must not download"));
+
+        BinaryInstaller.CacheInspection result = installer(mustNotRun).inspect(manifest, LINUX, cache);
+
+        assertEquals(target, result.target());
+        assertEquals(BinaryInstaller.CacheState.MISSING, result.state());
+        assertFalse(result.valid());
+        assertEquals(0, mustNotRun.calls.get());
+    }
+
+    @Test
+    void inspectVerifiesCachedBinaryWithoutDownloading() throws Exception {
+        byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
+        String sha = sha256(data);
+        BuildManifest manifest = manifest("v1.2.3", sha);
+        Path cache = tempDir.resolve("cache");
+        Path installed = installer(new FakeDownloader(data, sha)).install(manifest, LINUX, cache);
+        FakeDownloader mustNotRun =
+                new FakeDownloader(data, sha, new AssertionError("inspect must not download"));
+
+        BinaryInstaller.CacheInspection result = installer(mustNotRun).inspect(manifest, LINUX, cache);
+
+        assertEquals(installed, result.target());
+        assertEquals(BinaryInstaller.CacheState.VALID, result.state());
+        assertTrue(result.valid());
+        assertEquals(0, mustNotRun.calls.get());
+    }
+
+    @Test
+    void inspectReportsInvalidCachedFileAndLeavesItUntouched() throws Exception {
+        byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
+        String sha = sha256(data);
+        BuildManifest manifest = manifest("v1.2.3", sha);
+        Path cache = tempDir.resolve("cache");
+        Path installed = installer(new FakeDownloader(data, sha)).install(manifest, LINUX, cache);
+        Files.writeString(installed, "tampered", StandardCharsets.UTF_8);
+        FakeDownloader mustNotRun =
+                new FakeDownloader(data, sha, new AssertionError("inspect must not download"));
+
+        BinaryInstaller.CacheInspection result = installer(mustNotRun).inspect(manifest, LINUX, cache);
+
+        assertEquals(installed, result.target());
+        assertEquals(BinaryInstaller.CacheState.INVALID, result.state());
+        assertFalse(result.valid());
+        assertEquals("tampered", Files.readString(installed, StandardCharsets.UTF_8));
+        assertEquals(0, mustNotRun.calls.get());
+    }
+
+    @Test
     void corruptCachedFileIsRepaired() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
         String sha = sha256(data);
@@ -258,6 +314,11 @@ class BinaryInstallerTest {
                         .install(manifest, new TargetPlatform("freebsd", "amd64"), tempDir.resolve("cache")));
         assertTrue(error.getMessage().contains("freebsd.amd64"));
         assertEquals(0, downloader.calls.get());
+
+        assertThrows(
+                ManifestException.class,
+                () -> installer(new FakeDownloader(data, sha))
+                        .inspect(manifest, new TargetPlatform("freebsd", "amd64"), tempDir.resolve("cache")));
     }
 
     @Test

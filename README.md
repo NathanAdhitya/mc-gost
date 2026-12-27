@@ -29,18 +29,25 @@ universal Fabric/NeoForge mod (that launches the headless binary for you).
 1. Download `mc-gost-mod-<tag>.jar` from a GitHub Release (or Modrinth) and place it in your
    Minecraft `mods` folder. The same JAR supports Fabric and NeoForge clients.
 2. Start Minecraft. On first launch the mod creates
-   `config/mc-gost.properties` with `enabled=true`, listen port `25565`, and
-   blank KCP overrides.
-3. The mod downloads the matching headless binary from the pinned GitHub
-   Release, verifies its embedded SHA-256 checksum, installs it in your user
-   cache, and starts it. The download logs progress every 10 seconds or every
-   10%, whichever comes first. Logs are forwarded to Minecraft's log.
+   `config/mc-gost.properties` with `enabled=true`, `missingBinary=ask`, listen
+   port `25565`, and blank KCP overrides.
+3. With the default `missingBinary=ask`, if the matching headless binary is
+   not cached or fails its embedded SHA-256 check, the mod does not download
+   it. It logs a multi-line notice with the target path, expected SHA-256,
+   pinned GitHub download URL, and config instructions 5 times, 60 seconds
+   apart, then skips the launch for that session. Set `missingBinary=allow` and
+   restart to download, verify, install, and start the binary automatically
+   (download progress logs every 10 seconds or 10%, whichever comes first), or
+   download it manually, place it at the target path, and restart.
+   `missingBinary=deny` skips the launch without the detailed notice.
 4. Edit `config/mc-gost.properties` and restart Minecraft to change the listen
-   port or KCP overrides. Blank override values use the server's values.
-   `enabled=false` disables the mod.
+   port, KCP overrides, missing-binary handling, or the startup DNS check
+   (`headless.dnsFilterCheck=false` stops the five probe lookups). Blank
+   override values use the server's values. `enabled=false` disables the mod.
 
-If the binary cannot be downloaded or fails verification, the mod logs the
-reason and does nothing else for that session.
+If an `allow` download cannot be completed or fails verification, the mod logs
+the reason and does nothing else for that session. Logs are written to
+Minecraft's log output.
 
 ### Quick Start - desktop app (manual)
 
@@ -80,6 +87,11 @@ mc-gost-headless-linux-amd64 \
 - `--watch-stdin` exits when stdin reaches EOF or a read error. The mod keeps
   the child's stdin pipe open and relies on this to stop the proxy when
   Minecraft exits. Without it, stop the process with SIGINT/SIGTERM.
+- `--dns-filter-check=false` skips the startup lookup of five public names used
+  to detect DNS-rebinding protection that blocks `127.0.0.1` answers. It emits
+  no warning and disables no other DNS or security check. The desktop app has
+  the same opt-out as the `dnsFilterCheck` setting, and `doctor` still runs the
+  check when invoked explicitly.
 - Every 60 seconds the headless process logs a one-line `stats:` snapshot with
   proxy connection, tunnel/session, and KCP counters to stderr.
 - On Windows headless builds use the GUI subsystem, so manual runs must be
@@ -120,7 +132,7 @@ To allow players to connect with mc-gost, you need 4 components:
 ```text
 *.mc-tun.example.com.     60 IN A    127.0.0.1
 *.mc-tun.example.com.     60 IN TXT  "gost=https://config.example.com/mc-gost/config.json;"
-config.example.com.       60 IN A    203.0.113.10   ; must be public
+config.example.com.       60 IN A    <PUBLIC_IP>   ; must be public; documentation ranges like 203.0.113.0/24 are rejected
 ```
 
 - TXT contains only `gost=https://...;`. It never contains the config or key.

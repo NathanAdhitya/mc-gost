@@ -152,7 +152,7 @@ func TestParseHeadlessArgsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseHeadlessArgs: %v", err)
 	}
-	if opts.listenPort != 25565 || opts.watchStdin {
+	if opts.listenPort != 25565 || opts.watchStdin || opts.skipDNSFilter {
 		t.Fatalf("defaults = %+v", opts)
 	}
 	if opts.overrides != (config.Overrides{}) {
@@ -171,11 +171,12 @@ func TestParseHeadlessArgsValues(t *testing.T) {
 		"--listen-port=12345",
 		"--overrides", `{"mtu":9000,"nodelay":0,"acknodelay":false}`,
 		"--watch-stdin",
+		"--dns-filter-check=false",
 	})
 	if err != nil {
 		t.Fatalf("parseHeadlessArgs: %v", err)
 	}
-	if opts.listenPort != 12345 || !opts.watchStdin {
+	if opts.listenPort != 12345 || !opts.watchStdin || !opts.skipDNSFilter {
 		t.Fatalf("opts = %+v", opts)
 	}
 	if opts.overrides.MTU == nil || *opts.overrides.MTU != 1500 {
@@ -203,6 +204,7 @@ func TestParseHeadlessArgsRejectsInvalid(t *testing.T) {
 		{"unknown flag", []string{"--unknown"}},
 		{"positional argument", []string{"positional"}},
 		{"bool with separate value", []string{"--watch-stdin", "true"}},
+		{"dns filter invalid bool", []string{"--dns-filter-check=maybe"}},
 		{"overrides missing value", []string{"--overrides"}},
 		{"overrides empty", []string{"--overrides", ""}},
 		{"overrides array", []string{"--overrides", "[]"}},
@@ -416,6 +418,30 @@ func TestHeadlessRuntimeStartsWithoutBlockingOnDNSWarning(t *testing.T) {
 	if _, err := net.Listen("tcp", addr); err != nil {
 		t.Errorf("listener port not released: %v", err)
 	}
+}
+
+func TestHeadlessRuntimeSkipsDNSDiagnosticWhenDisabled(t *testing.T) {
+	var stderr lockedBuffer
+	called := make(chan struct{}, 1)
+	rt, _, _ := startHeadlessRuntimeOnFreePort(t, &stderr, func(rt *headlessRuntime) {
+		rt.skipDNSFilter = true
+		rt.dnsCheck = func(context.Context) security.DNSResult {
+			called <- struct{}{}
+			return security.DNSResult{OK: false, Detail: "should not run"}
+		}
+	})
+	select {
+	case <-called:
+		t.Fatal("DNS diagnostic ran with --dns-filter-check=false")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if strings.Contains(stderr.String(), "DNS filter diagnostic") {
+		t.Fatalf("skipped DNS diagnostic logged a warning: %s", stderr.String())
+	}
+	testutil.WaitFor(t, "listening log", 2*time.Second, func() bool {
+		return strings.Contains(stderr.String(), "listening on")
+	})
+	rt.close()
 }
 
 func TestWatchStdinEOFAndReadError(t *testing.T) {

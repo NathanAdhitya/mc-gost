@@ -481,6 +481,71 @@ func TestMaxEntriesRefusesWhenAllActive(t *testing.T) {
 	}
 }
 
+func TestMaxEntriesForceClosesOldestTaintedActiveGeneration(t *testing.T) {
+	r := newRig(t, Options{MaxEntries: 2})
+	cfgA := testConfig(t, "a.example.com")
+	cfgB := testConfig(t, "b.example.com")
+	cfgC := testConfig(t, "c.example.com")
+
+	connA, err := r.m.Dial(context.Background(), cfgA)
+	if err != nil {
+		t.Fatalf("Dial A: %v", err)
+	}
+	defer connA.Close()
+	streamA := r.factory.dialer(t, 0).lastStream(t)
+	streamA.setReadError(errors.New("simulated NAT blackhole"))
+	if _, err := connA.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected read error")
+	}
+
+	connB, err := r.m.Dial(context.Background(), cfgB)
+	if err != nil {
+		t.Fatalf("Dial B: %v", err)
+	}
+	defer connB.Close()
+
+	if closed, _ := trackedState(r.base(t, 0)); closed {
+		t.Fatal("tainted generation base closed before its stream drained")
+	}
+
+	connC, err := r.m.Dial(context.Background(), cfgC)
+	if err != nil {
+		t.Fatalf("Dial C with active tainted generation: %v", err)
+	}
+	defer connC.Close()
+
+	if got := r.factory.count(); got != 3 {
+		t.Fatalf("factory calls = %d, want 3", got)
+	}
+	if closed, _ := trackedState(r.base(t, 0)); !closed {
+		t.Fatal("oldest tainted generation base was not force-closed")
+	}
+	if closed, _ := trackedState(r.base(t, 1)); closed {
+		t.Fatal("healthy generation B was closed")
+	}
+	if closed, _ := trackedState(r.base(t, 2)); closed {
+		t.Fatal("new healthy generation C was closed")
+	}
+
+	r.m.mu.Lock()
+	got := len(r.m.entries)
+	r.m.mu.Unlock()
+	if got != 2 {
+		t.Fatalf("entries = %d after force close, want 2", got)
+	}
+	if !strings.Contains(joinLogMessages(r.ring.Entries()), "force-closed oldest tainted generation 1") {
+		t.Fatalf("force-close was not logged: %v", r.ring.Entries())
+	}
+}
+
+func joinLogMessages(entries []logging.Entry) string {
+	parts := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		parts = append(parts, entry.Message)
+	}
+	return strings.Join(parts, "\n")
+}
+
 func TestClearDrainsActiveGeneration(t *testing.T) {
 	r := newRig(t, Options{})
 	cfg := testConfig(t, "tunnel4.example.com")

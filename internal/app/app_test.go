@@ -49,12 +49,20 @@ func newTestApp(t *testing.T, settingsPath, logPath string) *App {
 // retries the release/bind race a bounded number of times before failing.
 func startTestAppOnFreePort(t *testing.T, settingsPath, logPath string, opts Options) (*App, int) {
 	t.Helper()
+	return startTestAppWithSeed(t, settingsPath, logPath, settings.Default(), opts)
+}
+
+func startTestAppWithSeed(
+	t *testing.T, settingsPath, logPath string, seed settings.Settings, opts Options,
+) (*App, int) {
+	t.Helper()
 	var a *App
 	port := testutil.RetryFreeLoopbackPort(t, "app start failed", testutil.EphemeralPortAttempts, func(port int) error {
 		if port == settings.DefaultListenPort {
 			return errors.New("ephemeral port is the default listen port")
 		}
-		if err := (settings.Settings{ListenPort: port}).Save(settingsPath); err != nil {
+		seed.ListenPort = port
+		if err := seed.Save(settingsPath); err != nil {
 			t.Fatalf("seed settings: %v", err)
 		}
 		opts.SettingsPath = settingsPath
@@ -151,7 +159,9 @@ func TestStatsInitial(t *testing.T) {
 func TestSaveSettingsRoundTrip(t *testing.T) {
 	settingsPath, logPath, _ := testPaths(t)
 	port := testutil.FreeLoopbackPort(t)
-	if err := (settings.Settings{ListenPort: port}).Save(settingsPath); err != nil {
+	seed := settings.Default()
+	seed.ListenPort = port
+	if err := seed.Save(settingsPath); err != nil {
 		t.Fatalf("seed settings: %v", err)
 	}
 	a := newTestApp(t, settingsPath, logPath)
@@ -492,6 +502,72 @@ func TestStartupDNSHealthyLookupProducesNoWarning(t *testing.T) {
 		if strings.Contains(entry.Message, "DNS filter diagnostic") {
 			t.Fatalf("healthy lookup logged a DNS warning: %q", entry.Message)
 		}
+	}
+}
+
+func TestStartupDNSCheckOptOutSkipsLookup(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	var lookups int
+	var mu sync.Mutex
+	lookup := func(context.Context, string) ([]netip.Addr, error) {
+		mu.Lock()
+		lookups++
+		mu.Unlock()
+		return nil, errors.New("must not run")
+	}
+	seed := settings.Default()
+	seed.DNSFilterCheck = false
+	a, _ := startTestAppWithSeed(t, settingsPath, logPath, seed, Options{DNSLookup: lookup})
+	select {
+	case <-a.dnsDone:
+	case <-time.After(time.Second):
+		t.Fatal("disabled DNS diagnostic did not complete")
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	got := lookups
+	mu.Unlock()
+	if got != 0 {
+		t.Fatalf("DNS diagnostic performed %d lookup(s) while opted out", got)
+	}
+	if st := a.Status(); st.DNSWarning != "" || st.DNSWarningDismissed {
+		t.Fatalf("opted-out DNS diagnostic produced warning %q dismissed=%v", st.DNSWarning, st.DNSWarningDismissed)
+	}
+	for _, entry := range a.Logs(0) {
+		if strings.Contains(entry.Message, "DNS filter diagnostic") {
+			t.Fatalf("opted-out DNS diagnostic logged a warning: %q", entry.Message)
+		}
+	}
+}
+
+func TestDisablingDNSCheckClearsCurrentWarning(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	lookup := func(context.Context, string) ([]netip.Addr, error) {
+		return nil, errors.New("lookup blocked by resolver")
+	}
+	a, _ := startTestAppOnFreePort(t, settingsPath, logPath, Options{DNSLookup: lookup})
+	select {
+	case <-a.dnsDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DNS diagnostic did not finish")
+	}
+	if st := a.Status(); st.DNSWarning != security.DNSFilterBanner {
+		t.Fatalf("DNSWarning = %q, want banner", st.DNSWarning)
+	}
+	in := a.GetSettings()
+	in.DNSFilterCheck = false
+	if err := a.SaveSettings(in); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	if st := a.Status(); st.DNSWarning != "" {
+		t.Fatalf("DNSWarning = %q after disabling check", st.DNSWarning)
+	}
+	loaded, err := settings.Load(settingsPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.DNSFilterCheck {
+		t.Fatal("DNSFilterCheck=false was not persisted")
 	}
 }
 

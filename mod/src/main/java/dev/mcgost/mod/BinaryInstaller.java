@@ -34,6 +34,27 @@ public final class BinaryInstaller {
 
     private static final ConcurrentMap<Path, ReentrantLock> JVM_LOCKS = new ConcurrentHashMap<>();
 
+    /** Result of verifying the cache without downloading anything. */
+    public enum CacheState {
+        VALID,
+        MISSING,
+        INVALID
+    }
+
+    public record CacheInspection(Path target, CacheState state) {
+        public CacheInspection {
+            Objects.requireNonNull(target, "target");
+            Objects.requireNonNull(state, "state");
+        }
+
+        public boolean valid() {
+            return state == CacheState.VALID;
+        }
+    }
+
+    private record CacheEntry(
+            Path directory, Path target, Path lockPath, String expected, String assetName, URI url) {}
+
     private final BinaryDownloader downloader;
     private final ModLog log;
 
@@ -42,23 +63,69 @@ public final class BinaryInstaller {
         this.log = Objects.requireNonNull(log, "log");
     }
 
-    public Path install(BuildManifest manifest, TargetPlatform platform, Path cacheRoot) throws IOException {
+    private static CacheEntry cacheEntry(BuildManifest manifest, TargetPlatform platform, Path cacheRoot)
+            throws IOException {
         Objects.requireNonNull(manifest, "manifest");
         Objects.requireNonNull(platform, "platform");
         Objects.requireNonNull(cacheRoot, "cacheRoot");
-
         String expected = manifest.checksum(platform);
         if (expected == null) {
             throw new ManifestException("manifest has no checksum for platform " + platform.key());
         }
         String assetName = platform.assetName();
         Path directory = cacheRoot.resolve("mc-gost").resolve(manifest.releaseTag()).resolve(expected);
-        Files.createDirectories(directory);
         Path target = directory.resolve(assetName);
         Path lockPath = directory.resolve(assetName + ".lock");
+        URI url = manifest.downloadUrl(platform);
+        return new CacheEntry(directory, target, lockPath, expected, assetName, url);
+    }
 
-        ReentrantLock jvmLock = JVM_LOCKS.computeIfAbsent(
-                lockPath.toAbsolutePath().normalize(), ignored -> new ReentrantLock());
+    private static ReentrantLock jvmLock(Path lockPath) {
+        return JVM_LOCKS.computeIfAbsent(lockPath.toAbsolutePath().normalize(), ignored -> new ReentrantLock());
+    }
+
+    /**
+     * Verifies the cache entry without downloading. A valid cached binary gets
+     * owner-execute permission restored; missing or invalid files are left
+     * untouched for the caller to report.
+     */
+    public CacheInspection inspect(BuildManifest manifest, TargetPlatform platform, Path cacheRoot) throws IOException {
+        CacheEntry entry = cacheEntry(manifest, platform, cacheRoot);
+        Files.createDirectories(entry.directory());
+        ReentrantLock jvmLock = jvmLock(entry.lockPath());
+        jvmLock.lock();
+        try {
+            try (FileChannel channel = FileChannel.open(
+                            entry.lockPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                    FileLock fileLock = channel.lock()) {
+                if (!fileLock.isValid()) {
+                    throw new IOException("could not lock binary cache entry");
+                }
+                if (isValidCachedFile(entry.target(), entry.expected())) {
+                    makeOwnerExecutable(entry.target());
+                    return new CacheInspection(entry.target(), CacheState.VALID);
+                }
+                if (Files.exists(entry.target(), LinkOption.NOFOLLOW_LINKS)) {
+                    return new CacheInspection(entry.target(), CacheState.INVALID);
+                }
+                return new CacheInspection(entry.target(), CacheState.MISSING);
+            }
+        } finally {
+            jvmLock.unlock();
+        }
+    }
+
+    public Path install(BuildManifest manifest, TargetPlatform platform, Path cacheRoot) throws IOException {
+        CacheEntry entry = cacheEntry(manifest, platform, cacheRoot);
+        String expected = entry.expected();
+        String assetName = entry.assetName();
+        Path directory = entry.directory();
+        Path target = entry.target();
+        Path lockPath = entry.lockPath();
+        URI url = entry.url();
+        Files.createDirectories(directory);
+
+        ReentrantLock jvmLock = jvmLock(lockPath);
         jvmLock.lock();
         try {
             try (FileChannel channel = FileChannel.open(
@@ -79,7 +146,6 @@ public final class BinaryInstaller {
                 } else {
                     log.infoSafely("mc-gost: headless binary not found in cache; expected at " + target);
                 }
-                URI url = manifest.downloadUrl(platform);
                 log.infoSafely("mc-gost: downloading headless binary from " + url + " to " + target);
                 Path temp = Files.createTempFile(directory, assetName + ".", ".part");
                 boolean installed = false;

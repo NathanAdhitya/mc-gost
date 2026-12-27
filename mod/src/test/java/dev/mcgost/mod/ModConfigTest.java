@@ -24,15 +24,19 @@ class ModConfigTest {
         ModConfig config = ModConfig.loadOrCreate(configDir);
 
         assertTrue(config.enabled());
+        assertEquals(MissingBinaryAction.ASK, config.missingBinary());
         assertEquals(25565, config.listenPort());
+        assertTrue(config.dnsFilterCheck());
         assertEquals("{}", config.overridesJson());
         assertTrue(config.overrides().isEmpty());
 
         Path file = configDir.resolve(ModConfig.FILE_NAME);
         assertTrue(Files.isRegularFile(file));
         assertEquals(ModConfig.DEFAULT_CONTENT, Files.readString(file, StandardCharsets.UTF_8));
+        assertTrue(ModConfig.DEFAULT_CONTENT.contains("missingBinary=ask\n"));
         assertTrue(ModConfig.DEFAULT_CONTENT.contains(
                 "headless.listenPort=" + ModConfig.DEFAULT_LISTEN_PORT + "\n"));
+        assertTrue(ModConfig.DEFAULT_CONTENT.contains("headless.dnsFilterCheck=true\n"));
     }
 
     @Test
@@ -40,7 +44,9 @@ class ModConfigTest {
         String text = String.join(
                 "\n",
                 "enabled=false",
+                "missingBinary=deny",
                 "headless.listenPort=25570",
+                "headless.dnsFilterCheck=false",
                 "headless.mtu=1400",
                 "headless.sndwnd=0",
                 "headless.rcvwnd=1",
@@ -54,7 +60,9 @@ class ModConfigTest {
 
         ModConfig config = ModConfig.parse(text);
         assertFalse(config.enabled());
+        assertEquals(MissingBinaryAction.DENY, config.missingBinary());
         assertEquals(25570, config.listenPort());
+        assertFalse(config.dnsFilterCheck());
         assertEquals(
                 "{\"mtu\":1400,\"sndwnd\":0,\"rcvwnd\":1,\"nodelay\":0,\"interval\":10,"
                         + "\"resend\":0,\"nc\":0,\"acknodelay\":false,\"dscp\":0}",
@@ -66,13 +74,16 @@ class ModConfigTest {
         ModConfig loaded = ModConfig.loadOrCreate(configDir);
         assertEquals(config.overridesJson(), loaded.overridesJson());
         assertFalse(loaded.enabled());
+        assertEquals(MissingBinaryAction.DENY, loaded.missingBinary());
         assertEquals(25570, loaded.listenPort());
+        assertFalse(loaded.dnsFilterCheck());
     }
 
     @Test
     void blankValuesAreOmittedAndAbsentKeysUseDefaults() throws Exception {
         String text = String.join(
                 "\n",
+                "headless.dnsFilterCheck=",
                 "headless.mtu=",
                 "headless.sndwnd=   ",
                 "headless.rcvwnd=",
@@ -86,9 +97,27 @@ class ModConfigTest {
 
         ModConfig config = ModConfig.parse(text);
         assertTrue(config.enabled());
+        assertEquals(MissingBinaryAction.ASK, config.missingBinary());
         assertEquals(25565, config.listenPort());
+        assertTrue(config.dnsFilterCheck());
         assertEquals("{}", config.overridesJson());
         assertTrue(config.overrides().isEmpty());
+    }
+
+    @Test
+    void missingBinaryModesAreParsedAndInvalidValuesFailClosed() throws Exception {
+        assertEquals(MissingBinaryAction.ASK, ModConfig.parse("missingBinary=ask\n").missingBinary());
+        assertEquals(MissingBinaryAction.ALLOW, ModConfig.parse("missingBinary=allow\n").missingBinary());
+        assertEquals(MissingBinaryAction.DENY, ModConfig.parse("missingBinary=deny\n").missingBinary());
+        assertEquals(MissingBinaryAction.ALLOW, ModConfig.parse("missingBinary= ALLOW \n").missingBinary());
+
+        for (String value : new String[] {"", "yes", "true", "1", "always", "ask allow"}) {
+            ModConfigException error = assertThrows(
+                    ModConfigException.class,
+                    () -> ModConfig.parse("missingBinary=" + value + "\n"),
+                    "missingBinary value should fail: " + value);
+            assertTrue(error.getMessage().contains("missingBinary"));
+        }
     }
 
     @Test
@@ -122,6 +151,7 @@ class ModConfigTest {
         assertThrows(ModConfigException.class, () -> ModConfig.parse("enabled=yes\n"));
         assertThrows(ModConfigException.class, () -> ModConfig.parse("headless.acknodelay=1\n"));
         assertThrows(ModConfigException.class, () -> ModConfig.parse("headless.acknodelay=maybe\n"));
+        assertThrows(ModConfigException.class, () -> ModConfig.parse("headless.dnsFilterCheck=maybe\n"));
     }
 
     @Test
@@ -207,5 +237,17 @@ class ModConfigTest {
                 command);
         assertNotNull(config.overrides().get("mtu"));
         assertEquals(1350L, config.overrides().get("mtu"));
+
+        ModConfig noDNS = ModConfig.parse("headless.dnsFilterCheck=false\n");
+        assertEquals(
+                List.of(
+                        binary.toString(),
+                        "--listen-port",
+                        "25565",
+                        "--overrides",
+                        "{}",
+                        "--dns-filter-check=false",
+                        "--watch-stdin"),
+                noDNS.commandLine(binary));
     }
 }

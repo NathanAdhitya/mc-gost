@@ -25,9 +25,10 @@ import (
 )
 
 type headlessOptions struct {
-	listenPort int
-	overrides  config.Overrides
-	watchStdin bool
+	listenPort    int
+	overrides     config.Overrides
+	watchStdin    bool
+	skipDNSFilter bool
 }
 
 func main() {
@@ -43,6 +44,7 @@ func parseHeadlessArgs(args []string) (headlessOptions, error) {
 	port := fs.Int("listen-port", 25565, "local Minecraft listen port")
 	overridesJSON := fs.String("overrides", "", "KCP tuning overrides as a JSON object")
 	watchStdin := fs.Bool("watch-stdin", false, "exit when stdin reaches EOF or errors")
+	dnsFilterCheck := fs.Bool("dns-filter-check", true, "run the startup DNS filter diagnostic")
 	if err := fs.Parse(args); err != nil {
 		return headlessOptions{}, fmt.Errorf("invalid flags: %w", err)
 	}
@@ -53,7 +55,11 @@ func parseHeadlessArgs(args []string) (headlessOptions, error) {
 		return headlessOptions{}, fmt.Errorf("invalid --listen-port %d: must be 1-65535", *port)
 	}
 
-	opts := headlessOptions{listenPort: *port, watchStdin: *watchStdin}
+	opts := headlessOptions{
+		listenPort:    *port,
+		watchStdin:    *watchStdin,
+		skipDNSFilter: !*dnsFilterCheck,
+	}
 	overridesSet := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "overrides" {
@@ -80,6 +86,7 @@ type headlessRuntime struct {
 	cancel        context.CancelFunc
 	dnsCheck      func(context.Context) security.DNSResult
 	statsInterval time.Duration
+	skipDNSFilter bool
 	statsWG       sync.WaitGroup
 	closeOnce     sync.Once
 }
@@ -107,6 +114,7 @@ func newHeadlessRuntime(opts headlessOptions, stderr io.Writer) *headlessRuntime
 		ctx:           ctx,
 		cancel:        cancel,
 		statsInterval: headlessStatsInterval,
+		skipDNSFilter: opts.skipDNSFilter,
 		dnsCheck: func(ctx context.Context) security.DNSResult {
 			return security.CheckDNSFilter(ctx, nil)
 		},
@@ -117,7 +125,9 @@ func (a *headlessRuntime) start() error {
 	if err := a.proxy.Start(); err != nil {
 		return err
 	}
-	go a.checkDNS()
+	if !a.skipDNSFilter {
+		go a.checkDNS()
+	}
 	a.statsWG.Add(1)
 	go func() {
 		defer a.statsWG.Done()

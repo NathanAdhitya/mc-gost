@@ -342,6 +342,7 @@ func TestReadModernErrors(t *testing.T) {
 		{"embedded port", modernFrame(778, "mc.example.com:25565", 25565, 2)},
 		{"space in host", modernFrame(778, "mc .example.com", 25565, 2)},
 		{"1025 byte host", modernFrame(778, longHost(MaxHost+1), 25565, 2)},
+		{"multibyte host within 1024 characters but over 1024 bytes", modernFrame(778, strings.Repeat("é", MaxHost/2+1), 25565, 2)},
 	}
 
 	for _, tt := range tests {

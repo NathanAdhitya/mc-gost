@@ -3,6 +3,7 @@ package security
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -29,9 +30,8 @@ func (a stubAddr) String() string  { return string(a) }
 
 func TestDialerTCPFallsBackAfterCandidateTimeout(t *testing.T) {
 	first := netip.MustParseAddr("1.1.1.1")
-	rejected := netip.MustParseAddr("192.168.1.10")
 	second := netip.MustParseAddr("8.8.8.8")
-	addrs := []netip.Addr{first, rejected, second}
+	addrs := []netip.Addr{first, second}
 	var calls []string
 	var firstDeadline time.Duration
 	d := &Dialer{
@@ -81,7 +81,7 @@ func TestDialerTCPFallsBackAfterCandidateTimeout(t *testing.T) {
 func TestDialerHonorsAddressFamily(t *testing.T) {
 	public4 := netip.MustParseAddr("1.1.1.1")
 	other4 := netip.MustParseAddr("8.8.8.8")
-	private4 := netip.MustParseAddr("10.0.0.1")
+	otherPublic4 := netip.MustParseAddr("9.9.9.9")
 	public6 := netip.MustParseAddr("2606:4700:4700::1111")
 	tests := []struct {
 		name    string
@@ -90,10 +90,10 @@ func TestDialerHonorsAddressFamily(t *testing.T) {
 		wantNet string
 		wantIP  string
 	}{
-		{"tcp4", "tcp4", []netip.Addr{public6, private4, public4, other4}, "tcp4", public4.String()},
-		{"tcp6", "tcp6", []netip.Addr{public4, private4, public6}, "tcp6", public6.String()},
-		{"udp4", "udp4", []netip.Addr{public6, private4, public4, other4}, "udp4", public4.String()},
-		{"udp6", "udp6", []netip.Addr{public4, private4, public6}, "udp6", public6.String()},
+		{"tcp4", "tcp4", []netip.Addr{public6, public4, other4, otherPublic4}, "tcp4", public4.String()},
+		{"tcp6", "tcp6", []netip.Addr{public4, otherPublic4, public6}, "tcp6", public6.String()},
+		{"udp4", "udp4", []netip.Addr{public6, public4, other4, otherPublic4}, "udp4", public4.String()},
+		{"udp6", "udp6", []netip.Addr{public4, otherPublic4, public6}, "udp6", public6.String()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -143,6 +143,108 @@ func TestDialerHonorsAddressFamily(t *testing.T) {
 				t.Fatal("dialed an address outside the requested family")
 			}
 		})
+	}
+}
+
+func TestDialerRejectsMixedPublicAndNonPublicAnswers(t *testing.T) {
+	public := netip.MustParseAddr("1.1.1.1")
+	loopback := netip.MustParseAddr("127.0.0.1")
+	private := netip.MustParseAddr("10.0.0.5")
+	mappedLoopback := netip.MustParseAddr("::ffff:127.0.0.1")
+	private6 := netip.MustParseAddr("fd00::1")
+
+	tests := []struct {
+		name    string
+		network string
+		addrs   []netip.Addr
+		want    []string
+	}{
+		{
+			name:    "public and loopback",
+			network: "tcp",
+			addrs:   []netip.Addr{public, loopback},
+			want:    []string{"mix", "127.0.0.1", "wildcard A"},
+		},
+		{
+			name:    "public and private",
+			network: "tcp",
+			addrs:   []netip.Addr{private, public},
+			want:    []string{"mix", "10.0.0.5"},
+		},
+		{
+			name:    "mapped loopback answer",
+			network: "tcp",
+			addrs:   []netip.Addr{public, mappedLoopback},
+			want:    []string{"mix", "127.0.0.1"},
+		},
+		{
+			name:    "private IPv6 answer with IPv4 request",
+			network: "tcp4",
+			addrs:   []netip.Addr{public, private6},
+			want:    []string{"mix", "fd00::1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dialed := false
+			d := &Dialer{
+				Lookup: func(context.Context, string) ([]netip.Addr, error) { return tt.addrs, nil },
+				Label:  "config host",
+				dial: func(context.Context, string, netip.Addr, int) (net.Conn, error) {
+					dialed = true
+					return stubConn{}, nil
+				},
+			}
+			_, err := d.DialContext(context.Background(), tt.network, "config.example.com:443")
+			if err == nil {
+				t.Fatal("DialContext succeeded for a mixed answer set")
+			}
+			if dialed {
+				t.Fatal("dialed a candidate from a mixed public/non-public answer set")
+			}
+			for _, want := range tt.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestDeveloperPolicyWarnsAndAllowsMixedAnswers(t *testing.T) {
+	public := netip.MustParseAddr("1.1.1.1")
+	private := netip.MustParseAddr("10.0.0.5")
+	var warnings []string
+	p := NewPolicy(func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+	p.SetDeveloperMode(true)
+	var calls []string
+	d := &Dialer{
+		Lookup: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{public, private}, nil
+		},
+		Label:  "config host",
+		Policy: p,
+		dial: func(_ context.Context, _ string, ip netip.Addr, _ int) (net.Conn, error) {
+			calls = append(calls, ip.String())
+			return stubConn{}, nil
+		},
+	}
+	conn, err := d.DialContext(context.Background(), "tcp", "config.example.com:443")
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	conn.Close()
+	if len(calls) != 1 || calls[0] != public.String() {
+		t.Fatalf("dialed %v, want only first candidate %s", calls, public)
+	}
+	joined := strings.Join(warnings, "\n")
+	for _, want := range []string{"developer mode:", "10.0.0.5", "config.example.com"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("warnings %q lack %q", joined, want)
+		}
 	}
 }
 

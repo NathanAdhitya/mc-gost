@@ -1,7 +1,7 @@
 # mc-gost Design
 
-Status: proposed v1 design (revised for headless, macOS, and the mod launcher)
-Date: 2026-12-14; revised 2026-12-26
+Status: v1 design (as built; audited 2026-12-27)
+Date: 2026-12-14; audited 2026-12-27
 Targets: Linux, Windows, and macOS on amd64/arm64
 Variants: desktop (Wails UI) and headless (pure Go CLI)
 UI: Wails v3.2.0, desktop variant only
@@ -15,8 +15,7 @@ Proxy protocol: HAProxy PROXY v2 (external upstream contract)
 
 mc-gost is a client for Minecraft Java Edition that lets a client connect to a
 subdomain whose DNS A record points at `127.0.0.1`. The client listens on
-`127.0.0.1:25565`, reads the Minecraft handshake to discover the requested
-hostname, resolves a DNS TXT pointer, downloads a small JSON config over HTTPS,
+`127.0.0.1:25565` by default, reads the Minecraft handshake to discover the requested hostname, resolves a DNS TXT pointer, downloads a small JSON config over HTTPS,
 validates and merges it, and forwards the raw TCP stream through a GOST KCP
 tunnel to a server-side GOST forwarder. The server sends PROXY protocol v2 to a
 fixed Minecraft upstream.
@@ -109,13 +108,15 @@ to the Minecraft JVM. The design is deliberately narrow:
 ### Desktop binary
 
 1. Download and launch the mc-gost desktop executable. There is no installer.
-2. The app binds `127.0.0.1:25565` and shows "Waiting for Minecraft".
+2. The app binds `127.0.0.1:25565` by default (or the configured port) and
+   shows "Waiting for Minecraft".
 3. The window may be minimized; the app keeps running while minimized. Closing
    the window quits the app. There is no auto-start; the user launches it each
    session.
 4. In Minecraft, connect to `mc.example.com` (A record `127.0.0.1`).
-5. On first connection, the app performs TXT and HTTPS discovery, establishes a
-   KCP tunnel, and forwards the connection.
+5. On first connection (or the desktop startup prefetch of the last successful
+   hostname), the app performs TXT and HTTPS discovery, establishes a KCP
+   tunnel, and forwards the connection.
 6. If the first packet is a status ping and discovery is still running, the app
    answers with a synthetic "mc-gost: connecting..." status response.
 7. The UI shows the connected hostname, tunnel endpoint, active connection
@@ -130,25 +131,33 @@ icons are not part of the product.
 
 1. Install one universal mod JAR with Fabric or NeoForge (client, Minecraft
    1.20.5 or newer). Start Minecraft. On first launch the mod creates
-   `config/mc-gost.properties` with `enabled=true` and the default `headless.*`
-   keys.
-2. In the background, the mod detects OS and architecture, downloads the
-   matching headless binary from the pinned GitHub release, verifies its
-   SHA-256 checksum against values embedded in the JAR, installs it in the
-   user's cache directory, and starts it with `--watch-stdin` and the headless
-   settings from the mod config.
+   `config/mc-gost.properties` with `enabled=true`, `missingBinary=ask`, and the
+   default `headless.*` keys.
+2. In the background, the mod detects OS and architecture and verifies the
+   cached headless binary against the SHA-256 checksum embedded in the JAR.
+   A valid cached binary starts immediately. If it is missing or unverified:
+   - `missingBinary=ask` (default) logs a multi-line notice with the reason,
+     target path, expected SHA-256, pinned GitHub download URL, and config
+     instructions 5 times, 60 seconds apart, then skips launch for the session;
+     it never downloads.
+   - `missingBinary=allow` downloads the matching binary from the pinned GitHub
+     release, verifies its SHA-256, installs it in the user's cache directory,
+     and starts it.
+   - `missingBinary=deny` skips launch without downloading or logging the
+     detailed notice.
 3. The headless process binds `127.0.0.1:25565`, writes logs to stderr (which
    the mod forwards to SLF4J/Minecraft's log), and serves Minecraft exactly
-   like the desktop app. There is no window and no browser UI.
-4. Changing KCP overrides or the listen port means editing
-   `config/mc-gost.properties` and restarting Minecraft. Blank override
-   properties use the server's values.
+   like the desktop app. There is no window, browser UI, or Java Swing dialog.
+4. Changing KCP overrides, the listen port, missing-binary handling, or the
+   startup DNS check means editing `config/mc-gost.properties` and restarting
+   Minecraft. Blank override properties use the server's values.
 5. When Minecraft exits, the mod closes the child's stdin and waits for a clean
    exit. If the JVM is killed, the pipe closes and the headless process exits.
    The mod never launches the desktop variant; desktop users download and run
    that binary separately and configure it in its own UI.
 
-If the binary is missing and cannot be downloaded or verified, the log states
+If the binary is missing in `ask` or `deny` mode, the mod does nothing else for
+that session. If an `allow` download fails or cannot be verified, the log states
 why and the mod does nothing else. If port 25565 is already in use, the
 headless process logs a clear error and exits; Minecraft shows "Connection
 refused".
@@ -182,7 +191,7 @@ Minecraft client
 ┌─────────────────────────┴────────────────────────────────────┐
 │ Universal Fabric/NeoForge mod JAR (client)                   │
 │  fabric.mod.json + META-INF/neoforge.mods.toml               │
-│  config/mc-gost.properties: enabled, headless.*               │
+│  config: enabled, missingBinary, headless.*                  │
 │  Java HttpClient download + built-in SHA-256 manifest        │
 └──────────────────────────────────────────────────────────────┘
    │ KCP / UDP, server-authoritative parameters
@@ -212,6 +221,7 @@ internal/settings/        desktop persisted overrides and UI settings
 internal/ui/              Wails service bindings (desktop only)
 frontend/                 desktop status, log, settings
 mod/                      universal Fabric/NeoForge launcher, config, downloader
+cmd/proxyprotov2udp-to-tcp/ optional operator companion (PROXY v2 DGRAM→TCP shim; not a release artifact)
 e2e/                      self-contained integration tests
 e2e/gostserver/           GOST forward+KCP fixture for client tests
 ```
@@ -238,7 +248,8 @@ Build selection:
 - Allow a configured port to resolve local conflicts.
 - v1 is IPv4 loopback only; `::1` is a future option.
 - Global semaphore: 256 active connections.
-- Per-domain semaphore: 64 active connections.
+- Per-hostname semaphore: 64 active connections (keyed by normalized routing
+  hostname, not by registrable domain).
 - Accept loop backs off on temporary errors.
 - If the listener cannot bind, desktop keeps the UI open and shows an
   actionable error with a "Change port" action. Headless logs a clear port
@@ -252,7 +263,9 @@ Build selection:
 - Buffer every byte read, including buffered read-ahead, for exact replay.
 - Reject connections that do not start with a valid handshake or supported
   legacy ping.
-- Clear the deadline after parsing.
+- The same 5-second handshake deadline bounds the follow-up status request and
+  synthetic ping writes/reads.
+- Clear the deadline after parsing (and after the status exchange).
 - Recover panics per connection.
 
 ### 5.3 Parse and normalize
@@ -264,70 +277,98 @@ type Handshake struct {
     ProtocolVersion int32
     RawHost         string
     RoutingHost     string
+    FallbackHost    string
     Port            uint16
     NextState       int32
     Legacy          bool
 }
 ```
 
-`RawHost` is preserved for logging and diagnostics. `RoutingHost` is normalized
-and validated. The raw packet bytes are forwarded unchanged.
+`RawHost` is preserved for diagnostics and must be escaped/sanitized before it
+is logged. `RoutingHost` is normalized and validated. `FallbackHost` is the
+normalized Minecraft 26.4 `_o` hostname when it is same-site with
+`RoutingHost`, and is used only as a TXT lookup fallback. The raw packet bytes
+are forwarded unchanged.
 
 ### 5.4 Status-ping throttle
 
 - Only `NextState == 1` (status) is throttled.
-- Per-host token bucket: 1 token/second, burst 3.
-- Global status limiter: 50/second.
+- Per-hostname token bucket: 1 token/second, burst 3. At most 1024 host buckets
+  are retained; the map clears when it reaches that bound.
+- Global status limiter: 50/second, burst 50.
 - If denied, close immediately without DNS, HTTP, or tunnel work.
 - Login (`2`) and transfer (`3`) bypass the status bucket but still obey global
-  and per-domain connection limits.
+  and per-hostname connection limits.
 
 ### 5.5 First-ping status response
 
-The first server-list ping can arrive before discovery and tunnel setup finish.
-When a status handshake arrives and no usable tunnel is cached:
+The first modern status ping can arrive before discovery and tunnel setup
+finish. When a modern status handshake arrives and no usable tunnel is cached:
 
-1. Start discovery asynchronously.
-2. Read the status request packet (`0x00`).
-3. Reply immediately with a synthetic status response:
+1. Start discovery asynchronously (unless an earlier discovery error is still
+   cached as a negative result).
+2. Read the status request packet (`0x00`) under the 5-second handshake
+   deadline.
+3. If discovery finished and a config is cached by then, forward the status
+   request normally instead.
+4. If discovery failed or the global lookup bucket cannot start it, close and
+   log without sending a synthetic response.
+5. Otherwise reply immediately with a synthetic status response:
    - packet `0x00`,
-   - bounded JSON with version name `mc-gost`, the client's protocol version,
-     players 0/0, and description "mc-gost: connecting...",
+   - bounded JSON (4 KiB) with version name `mc-gost`, the client's protocol
+     version, players 0/0, and description "mc-gost: connecting...",
    - no favicon, no player sample, no server address.
-4. If the client sends the ping packet (`0x01`), reply with a pong and close.
-5. Keep the discovery promise alive so the next status ping uses the real
+6. If the client sends the ping packet (`0x01`) within the 5-second deadline,
+   reply with a pong and close.
+7. Keep the discovery promise alive so the next status ping uses the real
    tunnel.
 
 Rules:
 
-- Only status receives a synthetic response. Login and transfer are never
-  answered synthetically.
+- Only modern status receives a synthetic response. Login and transfer are
+  never answered synthetically.
+- Legacy 1.6 pings are never answered synthetically. If a config is cached,
+  forward the legacy ping; otherwise start discovery and close so the next ping
+  uses the tunnel.
 - Apply the normal status-ping token bucket.
 - Bound the JSON and packet size.
 - If discovery finishes before the status request, forward normally instead.
-- If discovery fails, close and log; do not send a misleading "online" response
+- If discovery fails after the synthetic response was sent, the connection
+  closes at the ping deadline or when the client closes; discovery errors are
+  logged and cached negatively. Never keep a synthetic connection open
   indefinitely.
 
 ### 5.6 Discovery
 
-- Cache key: normalized hostname.
-- Positive TTL: 60 seconds, aligned with DNS/config cache headers.
-- Negative TTL: 15 seconds.
-- Maximum cache entries: 256, LRU.
+- Cache key: normalized primary hostname.
+- Positive TTL: fixed 60 seconds; client ignores DNS and HTTP `Cache-Control`
+  headers.
+- Negative TTL: fixed 15 seconds.
+- Maximum cache entries: 256 total across positive and negative entries, LRU.
 - Singleflight per hostname.
-- Global lookup token bucket: 10/second.
-- Prefetch the last successful desktop hostname on app start if available.
+- Global lookup token bucket: 10/second, burst 5. Each TXT lookup (primary or
+  `_o` fallback) consumes one token.
+- TXT lookup order: query the primary host; if that lookup or parse yields no
+  usable `gost=` directive and `_o` is a same-site normalized hostname, try
+  `_o` as a second TXT lookup. The config URL is always validated against the
+  primary hostname, never against `_o`.
+- Prefetch the last successful desktop hostname from persisted desktop settings
+  on app start if available; prefetch uses the same strict discovery policy.
 - Headless has no remembered host and performs no prefetch.
-- First status ping is answered by the synthetic response in 5.5; discovery
-  continues with a 4-5 second total budget.
+- The first status ping is answered by the synthetic response in 5.5 without
+  waiting for discovery. The fetch itself has a 10-second total budget (§7.4).
 - Prefetch only the last successful hostname; no persistent KCP key cache.
+- Changing desktop overrides invalidates positive/negative entries and detaches
+  in-flight fetches so stale results are not cached.
 
 ### 5.7 Tunnel and pipe
 
-- Get or create a tunnel for the effective config.
-- Tunnel cache: maximum 8 entries, 10-minute idle TTL, reference-counted.
+- Get or create a tunnel for the effective config (§9.2).
+- Tunnel cache: maximum 8 generations total, 10-minute idle TTL,
+  reference-counted.
 - Dial deadline: 5 seconds for the KCP session; 10 seconds for the first stream.
-- Replay the exact buffered handshake and any pre-read bytes.
+- Replay the exact buffered handshake and any pre-read bytes. Retries are not
+  allowed after replay bytes have been written.
 - Pipe both directions with half-close support where available.
 - On error, close both sides, update status/logs, and release the stream.
 - No hard connection lifetime; rely on Minecraft/client close, TCP keepalive,
@@ -343,18 +384,27 @@ Rules:
 |---|---|
 | First frame | 4 KiB |
 | VarInt | 5 bytes |
-| Host string | 1024 bytes/characters |
+| Raw host field | 1024 UTF-8 bytes (including 26.4 properties and forwarding data) |
+| Normalized routing hostname | 253 ASCII characters; labels 1-63 |
 | Legacy host | 255 UTF-16 code units |
 | Protocol version | signed int32; negative and high-bit values accepted |
-| Next state | 1, 2, 3; unknown non-negative values forwarded |
+| Next state | 1, 2, 3; unknown non-negative values forwarded; negative rejected |
+
+The 1024-byte raw-host limit is a strict client bound (it includes all query
+properties and forwarding suffixes). It is stricter than the protocol's
+1024-character limit for multibyte text: a host within 1024 characters but
+larger than 1024 UTF-8 bytes is rejected. A 1024-byte host still fits inside
+the 4 KiB first-frame cap.
 
 The parser rejects:
 
 - negative or zero frame length,
 - frame length above the cap,
 - VarInts longer than 5 bytes,
+- non-zero packet ID or extra bytes inside the handshake frame,
 - negative or oversized string lengths,
 - invalid UTF-8,
+- negative next state,
 - truncated payloads,
 - empty host after normalization.
 
@@ -362,20 +412,31 @@ The parser rejects:
 
 1. Split at the first NUL. Forge and Bungee data live after it.
 2. Handle TCPShield forms:
-   - Standard suffix: `host///ip:port///timestamp///signature`.
-   - Tolerate a leading `///host` variant from older tools.
-3. Split at the first `?` (Minecraft 26.4 properties).
-4. If 26.4 `_o` is present, keep it only as a same-eTLD+1 TXT fallback.
-5. Trim one trailing dot.
-6. Lowercase.
-7. IDNA `ToASCII`.
-8. Validate:
-   - 1-253 characters,
-   - labels 1-63,
+   - Standard suffix: `host///ip:port///timestamp///signature`; cut at the first
+     `///`.
+   - Tolerate a leading `///host` variant from older tools: trim one leading
+     `///` before cutting a suffix.
+3. Split at the first `?` (Minecraft 26.4 properties). The primary host is
+   everything before `?`; raw host properties are parsed only for `_o`.
+4. Extract `_o` (the first `_o` property, percent-decoded once; malformed
+   escapes or invalid values are ignored). Keep it only if it normalizes as a
+   domain sharing the primary's eTLD+1, for use as a TXT fallback. Ignore all
+   other property keys.
+5. Tolerate the pre-26.4 `id@host` form by stripping everything through the
+   last `@` from the primary host before normalization.
+6. Trim one trailing dot.
+7. Lowercase.
+8. IDNA `Lookup` profile `ToASCII`.
+9. Validate:
+   - 1-253 ASCII characters,
+   - labels 1-63, letters/digits/hyphen only, no leading or trailing hyphen,
    - no empty labels, spaces, control characters, backslashes, percent escapes,
-   - not an IP literal,
-   - not `localhost`,
+     or other invalid characters,
+   - not an IP literal or alternate numeric IPv4 form (`127.1`, `0x7f.0.0.1`),
+   - not `localhost` or `*.localhost`,
    - has a public-suffix eTLD+1.
+
+`RawHost` is never used for routing and is sanitized before logging.
 
 ### 6.3 Minecraft 26.4
 
@@ -395,9 +456,15 @@ Rules:
 - Preserve the entire raw host, including properties, to the upstream.
 - Never use `_id` or `_o` for authorization.
 - Do not use `_o` as the sole routing key.
-- If `_o` differs but shares the primary's eTLD+1, it may be tried as a TXT
-  fallback; otherwise ignore it.
-- Test 1024-char hosts and 1025-char rejection.
+- `_o` is tried as a TXT fallback only when the primary TXT lookup or parse
+  yields no usable `gost=` directive. It must normalize as a domain sharing the
+  primary's eTLD+1; otherwise ignore it. The config URL is always validated
+  against the primary hostname.
+- Tolerate the pre-26.4 `id@host` form by stripping the prefix through the last
+  `@` before normalization; preserve the raw host upstream.
+- Test 1024-byte hosts (including query properties and forwarding suffixes) and
+  1025-byte rejection, plus multibyte hosts that are ≤1024 characters but
+  >1024 UTF-8 bytes.
 
 ### 6.4 Forge, NeoForge, Fabric, Bungee, TCPShield
 
@@ -429,7 +496,9 @@ SRV is the least reliable part of the DNS setup.
   - target must have its own A record `127.0.0.1`,
   - port must match the app's listen port,
   - TXT must exist on both original and target names.
-- The app never performs SRV resolution itself.
+- The app never performs SRV resolution itself. E2E "SRV" cases exercise
+  handshakes that carry a resolved primary host and `_o`, not client SRV
+  lookups.
 
 ---
 
@@ -443,13 +512,17 @@ gost=https://config.example.com/mc-gost/config.json;
 
 Parsing:
 
-- Concatenate character-strings within each TXT record.
-- Do not require or emit parentheses.
-- Split directives on `;`.
-- Find exactly one `gost=` directive.
-- Ignore unrelated records (SPF, site verification).
-- Fail closed on a malformed `gost=` record or two conflicting `gost=` records.
-- Maximum TXT payload: 4 KiB across at most 16 records.
+- Concatenate character-strings within each TXT record. Zone-style quotes
+  and outer parentheses are tolerated but not required or emitted.
+- Split directives on `;` within each record, trimming whitespace; directive
+  keys are case-sensitive.
+- Find exactly one `gost=` directive across all records. Two `gost=` directives
+  fail closed even when identical (treated as conflicting).
+- Ignore unrelated directives/records (SPF, site verification); a `gost` with
+  no value, an empty `gost=`, a malformed `gost=` record, or a bare directive
+  after `gost=` fails closed.
+- Maximum TXT payload: 4 KiB across at most 16 records; more than 16 records or
+  more than 4 KiB total fails closed.
 - Reject semicolons inside the URL.
 
 ### 7.2 Config URL validation
@@ -465,11 +538,20 @@ Parsing:
   - The full PSL, including private suffixes, is required.
   - `foo.github.io` and `bar.github.io` must not match.
   - `foo.github.io` and `config.foo.github.io` may match.
-- Resolve and filter addresses at dial time.
+- Query strings are allowed within the URL length cap; error messages strip
+  query strings and other sensitive URL components.
+- Resolve every A/AAAA answer at dial time. If **any** resolved address is
+  loopback/private/link-local/CGNAT/multicast/documentation/benchmarking/
+  reserved (after unmapping IPv4-mapped IPv6), reject the whole host before
+  dialing anything. Never partially dial a mixed answer set. Resolve once in
+  the dialer and dial only the validated addresses; TLS SNI/certificate
+  verification uses the URL hostname.
 - Wildcard A is accepted for game hostnames. If a wildcard A also covers the
   config or tunnel hostname, the resulting loopback answer is rejected at dial
-  time; tell the operator to use an explicit public record outside the
-  wildcard.
+  time; tell the operator to use an explicit public record that overrides the
+  wildcard or a name outside the wildcard.
+- Normal mode applies the HTTPS/TLS rules above. Desktop-only developer mode
+  relaxes them only as described in §11.9.
 
 ### 7.3 Redirect policy
 
@@ -483,17 +565,21 @@ For every redirect:
 - Reject userinfo, fragments, IP literals, and malformed hosts.
 - Normalize the host (IDNA, lowercase, trailing dot).
 - Require same eTLD+1 as the **original handshake hostname**.
-- Reject if any resolved address is private/loopback/link-local/CGNAT/
-  multicast/documentation/benchmarking/reserved.
-- Keep the custom dialer active for the hop; the IP filter runs at dial time.
-- Maximum 3 redirects.
+- Resolve every A/AAAA answer at dial time and reject the whole hop before
+  dialing if any resolved address is non-public (same classifier and
+  reject-any rule as §7.2).
+- Keep the custom dialer active for the hop; the IP check runs at dial time.
+- Maximum 3 redirects (a redirect loop fails by hitting this limit or earlier
+  on validation).
 - Total fetch budget <= 10 seconds.
-- Redirect bodies are drained up to a small cap and closed.
+- Redirect bodies are drained up to a small cap (8 KiB) and closed.
 - Cookies and environment proxies are disabled.
 - 3xx responses without a usable `Location` fail closed.
 
 A same-domain CDN hop is allowed. A redirect to another registrable domain,
-HTTP, a private address, or a metadata endpoint is rejected.
+HTTP, a non-443 port, userinfo/fragment, an IP literal, a non-public address, or
+a metadata endpoint is rejected (developer mode relaxes policy rules per
+§11.9; redirect count and time/size bounds remain enforced).
 
 ### 7.4 HTTP client
 
@@ -502,11 +588,14 @@ HTTP, a private address, or a metadata endpoint is rejected.
 - `Transport.Proxy = nil`.
 - `DisableCompression = true`.
 - `TLSClientConfig.MinVersion = tls.VersionTLS12`.
-- TLS certificate verification enabled.
-- Dial context resolves, filters, and dials public addresses only.
+- TLS certificate verification enabled (normal mode; desktop developer mode
+  disables verification with a warning per §11.9).
+- Dial context resolves every address at dial time and dials only when all
+  answers are public; mixed answers are rejected before dialing.
 - `TLSHandshakeTimeout`: 3 seconds.
 - `ResponseHeaderTimeout`: 4 seconds.
-- Total request timeout: 10 seconds.
+- Total request timeout/fetch budget: 10 seconds across TXT, redirects, TLS,
+  headers, and body.
 - `MaxResponseHeaderBytes`: 16 KiB.
 - `Accept-Encoding: identity`.
 - Response status must be 200.
@@ -515,12 +604,17 @@ HTTP, a private address, or a metadata endpoint is rejected.
 
 ### 7.5 Caching
 
-- Positive config cache: 60 seconds.
-- Negative cache: 15 seconds.
-- Config cache keyed by the original normalized handshake hostname.
-- Singleflight per hostname.
-- Maximum 256 entries, LRU.
-- Cache stores validated configs only; raw TXT/JSON bodies are not retained.
+- Positive config cache: fixed 60 seconds; response `Cache-Control` headers
+  do not alter the TTL.
+- Negative cache: fixed 15 seconds.
+- Config cache keyed by the original normalized primary handshake hostname;
+  an `_o` TXT fallback does not create a separate cache entry.
+- Singleflight per hostname; config discovery cache is bounded 256 entries
+  total across positive and negative entries, LRU.
+- Cache stores validated configs and sanitized error messages only; raw
+  TXT/JSON bodies are not retained.
+- Changing desktop overrides clears discovery-cache entries and detaches
+  in-flight fetches so pre-change results cannot be cached.
 - KCP key stays in memory and is never written to disk or logs.
 
 ### 7.6 Startup DNS-filter diagnostic
@@ -533,21 +627,23 @@ Known public names that currently resolve to `127.0.0.1`:
 
 ```text
 localtest.me
-*.localtest.me
 lvh.me
-*.lvh.me
 127.0.0.1.nip.io
 127-0-0-1.sslip.io
 localhost.direct
 ```
 
-Do not rely on `vcap.me`; it does not currently resolve to loopback.
+Do not rely on `vcap.me`; it does not currently resolve to loopback. Probe
+these five exact names (no wildcard lookups).
 
 Behavior:
 
-- At startup, resolve one or more of these names with a 2-second timeout.
-- Expected result: `127.0.0.1`.
-- If the lookups are blocked, fail, or return a non-loopback address:
+- At startup, unless opted out, resolve all five names concurrently under one
+  shared 2-second timeout.
+- Expected result: every probe returns only `127.0.0.1` (after unmapping
+  IPv4-mapped IPv6; any AAAA or other answer fails the probe).
+- If any lookup is blocked, fails, returns no addresses, or returns a
+  non-loopback address:
   - desktop shows a dismissable warning:
     "Your DNS resolver or router may block hostnames that resolve to 127.0.0.1.
     Minecraft may not resolve the bridge subdomain. A hosts-file entry can work
@@ -559,20 +655,32 @@ Behavior:
   - serve traffic.
 - Dismissing the desktop warning has no other effect and is persisted in
   desktop settings. Headless does not persist or dismiss it and logs it on
-  every process start if the check fails. There is no blocking mode, no
-  listener disable, and no retry-only screen.
+  every process start if the check is enabled and fails. There is no blocking
+  mode, no listener disable, and no retry-only screen.
 - If DNS is unavailable, produce the same desktop warning or headless log
-  warning, or skip it; either way, continue.
+  warning (when the check is enabled) and continue.
+- Privacy opt-out (skips the five startup probes entirely; no DNS queries and
+  no warning):
+  - desktop: persisted `dnsFilterCheck` setting, default `true`, UI checkbox;
+    dismissal of the warning is a separate setting;
+  - headless: `--dns-filter-check=false` (default `true`);
+  - mod config: `headless.dnsFilterCheck=true` in generated config (blank or
+    absent means true; `false` passes `--dns-filter-check=false`);
+  - `mc-gost doctor` still runs the diagnostic when explicitly invoked;
+  - opting out does not disable normal DNS resolution, TXT/config fetch, or
+    dial-time public-IP filtering.
 - The diagnostic makes no HTTPS request and no config fetch.
 - Also available in `mc-gost doctor`.
-- At runtime, if the actual config/tunnel host resolves loopback/private,
-  report an actionable per-connection error (desktop UI, or headless stderr
-  log) that mentions wildcard A when relevant. That is the client's SSRF
-  classifier, separate from this DNS-filter diagnostic.
+- At runtime, if the actual config/tunnel host resolves only to
+  loopback/private (or returns any mixed public/non-public answer), report an
+  actionable per-connection error (desktop UI, or headless stderr log) that
+  mentions wildcard A when relevant. That is the client's SSRF classifier,
+  separate from this DNS-filter diagnostic.
 
 Tests use a fake resolver for determinism. A blocked resolver must produce a
 desktop warning and a headless log warning while the listener and config/tunnel
-paths still work.
+paths still work. Opt-out tests verify no probe lookup and no warning in
+desktop, headless, and mod-config paths.
 
 ---
 
@@ -632,29 +740,50 @@ Precedence:
    - desktop: UI controls, persisted in desktop `settings.json`;
    - headless: `--overrides <json>` supplied from `headless.*` properties in
      the mod config, or passed directly on the command line for standalone use.
-5. Validation/clamping.
+5. User-override clamping.
 
-### 8.4 Bounds
+Server values (including explicit tuning values) are validated strictly and
+out-of-range values fail the config; user overrides are clamped to the same
+bounds. Explicit user zero/false values remain set; absent override keys leave
+the server value unchanged.
 
-| Field | Rule |
+Mode presets affect only `nodelay`, `interval`, `resend`, and `nc`:
+
+| `mode` | `nodelay` | `interval` | `resend` | `nc` |
+|---|---:|---:|---:|---:|
+| `normal` | 0 | 40 | 2 | 1 |
+| `fast` | 0 | 30 | 2 | 1 |
+| `fast2` | 1 | 20 | 2 | 1 |
+| `fast3` | 1 | 10 | 2 | 1 |
+| empty | defaults | defaults | defaults | defaults |
+
+Explicit server tuning fields override the expanded preset; user overrides
+override both.
+
+### 8.4 Bounds and defaults
+
+Required fields are `version`, `host`, `port`, `crypt`, and `key`. Other
+fields have the defaults shown below and may be omitted.
+
+| Field | Rule / default |
 |---|---|
-| `version` | must be 1 |
-| `host` | valid DNS name or public IP; <=253 |
-| `port` | 1-65535 |
-| `crypt` | allowlist; reject unknown; `none` rejected by default |
-| `key` | 8-256 bytes; no empty value |
-| `datashard`/`parityshard` | both 0 or both 1-128; sum <=256 |
-| `nocomp` | boolean |
-| `smuxver` | 1 or 2 |
-| `mode` | normal, fast, fast2, fast3, or empty |
-| `mtu` | 576-1500; warn below 1280 |
-| `sndwnd`/`rcvwnd` | 64-2048 |
-| `nodelay` | 0 or 1 |
-| `interval` | 10-100 ms |
-| `resend` | 0-2 |
-| `nc` | 0 or 1 |
-| `acknodelay` | boolean |
-| `dscp` | 0-63 |
+| `version` | must be 1 (required) |
+| `host` | valid DNS name <=253 or public IP literal (required; bracketed IPv6 accepted and normalized); IPv6 tunnel endpoints are allowed; developer mode relaxes non-public/invalid-name policy per §11.9 |
+| `port` | 1-65535 (required) |
+| `crypt` | allowlist, lowercased; reject unknown; `none` always rejected |
+| `key` | 8-256 bytes; no empty value (required) |
+| `datashard`/`parityshard` | both 0 or both 1-128; sum <=256; default 0/0 |
+| `nocomp` | boolean; default false |
+| `smuxver` | 1 or 2; default 1 |
+| `mode` | normal, fast, fast2, fast3, or empty; default empty |
+| `mtu` | 576-1500; default 1350; warn below 1280 (logged once per hostname) |
+| `sndwnd`/`rcvwnd` | 64-2048; default 1024/1024 |
+| `nodelay` | 0 or 1; default 0 |
+| `interval` | 10-100 ms; default 30 |
+| `resend` | 0-2; default 2 |
+| `nc` | 0 or 1; default 1 |
+| `acknodelay` | boolean; default false |
+| `dscp` | 0-63; default 0 |
 
 Strict JSON:
 
@@ -663,6 +792,10 @@ Strict JSON:
 - integer-only numeric fields
 - maximum body 64 KiB
 - missing required fields fail closed
+- `null` for an optional field is treated as absent; `null` for a required
+  field fails as missing
+- JSON object keys are case-sensitive per field tags; duplicate keys are not
+  rejected by the decoder (last value wins)
 
 ### 8.5 KCP metadata layering
 
@@ -753,7 +886,7 @@ tunnelEntry:
   generation
   kcpDialer
   trackedBaseUDPDialer
-  health: healthy | tainted | dead
+  health: opening | healthy | tainted
   refCount
   lastUsed
 ```
@@ -761,22 +894,36 @@ tunnelEntry:
 Rules:
 
 - one KCP dialer and one base UDP socket set per generation;
-- new connections only use a `healthy` entry;
-- on `IsClosed`, dial failure, stream-open failure, write error, or read
-  timeout, atomically mark the entry `tainted`;
+- new connections only use a `healthy` entry; concurrent creations for one
+  config fingerprint are singleflighted, and waiting dials reuse the opening
+  generation once it publishes healthy;
+- on `IsClosed`, dial failure, stream-open failure, or any non-benign read/write
+  I/O error (including a timeout), atomically mark the entry `tainted`;
 - tainted entries are excluded from new dials immediately;
 - create a new generation (new UDP socket + new KCP dialer) without waiting for
   the old streams to drain;
-- retry a failed dial once with the fresh generation;
+- retry a failed dial once with the fresh generation; retries apply only to
+  generation-setup failures (dialer/connector init, KCP dial, forward-stream
+  open) before any replay bytes are written; once handshake bytes are sent
+  there is no retry;
 - old streams continue until they error or close; when `refCount` reaches zero,
   close the old base sockets;
-- keep at most one healthy entry and one draining tainted entry per config;
-- global cache limit: 8 entries; evict zero-ref tainted/expired entries first;
-- ordered shutdown: listener -> accept stop -> drain with timeout -> close all
-  base sockets.
+- there is no per-config limit of one draining generation: a config may have
+  one healthy generation and multiple tainted draining generations, bounded
+  only by the global cache limit;
+- global cache limit: 8 generations (healthy, opening, and tainted count); evict
+  zero-reference entries first (tainted, expired healthy, then LRU healthy);
+  if all entries are pinned, force-close the oldest tainted generation
+  (lowest generation number), closing its base sockets and dropping its active
+  streams with a warning count; if all entries are active healthy/opening
+  generations, fail the new dial with a clear cache-full error;
+- ordered shutdown: stop accepting and close the listener, close active client
+  connections and tunnel streams, wait up to 3 seconds for handlers to exit,
+  then close all base sockets (and reject further dials).
 
 This fixes the dead-session case: an open status ping or idle stream cannot pin
-a dead generation and block the next login.
+a dead generation and block the next login, and dead tainted generations cannot
+permanently exhaust the cache.
 
 Do not fork or replace `go-gost/x`. A `Close()` PR upstream is a follow-up.
 
@@ -791,10 +938,26 @@ The server never accepts a client-selected target.
 
 - v2 only.
 - v1 can silently omit the header when KCP yields UDP addresses; never use it.
-- Header source is the KCP peer address.
+- Wire contract produced by the GOST `forward` handler over KCP:
+  - PROXY v2 signature and version/command (`PROXY`),
+  - address family INET/INET6,
+  - transport protocol `DGRAM` (UDP) because KCP carries UDP peer addresses,
+  - source = KCP peer UDP IP and ephemeral UDP port (not the original Minecraft
+    TCP source port),
+  - destination = the forwarder target address/port,
+  - followed immediately by the unchanged Minecraft bytes.
+- The E2E fixture asserts signature, version/command, IPv4/UDP family/proto,
+  source and destination addresses, and the following handshake bytes.
+- TCP-only downstreams may reject a `DGRAM` header or fail to rewrite it. The
+  optional companion tool `cmd/proxyprotov2udp-to-tcp` accepts GOST's PROXY v2
+  header, rewrites the transport byte to `STREAM`, preserves the address block,
+  and forwards over TCP. It is an operator companion built and published
+  separately (container workflow), not one of the 12 release binaries. It must
+  stay on a private network or use a source allowlist because anyone who can
+  connect can supply a PROXY header.
 - Upstream PROXY v2 acceptance and firewall configuration are the operator's
-  responsibility; this repository only defines the wire contract.
-- E2E asserts the v2 signature, source IP/port, and following handshake bytes.
+  responsibility; this repository only defines the wire contract. The upstream
+  firewall should allow only the GOST server (or companion proxy) source.
 
 ---
 
@@ -807,25 +970,34 @@ and the minimal fixture used by E2E tests.
 ### 10.1 DNS
 
 ```text
+mc.example.com.       60 IN A    127.0.0.1
 *.mc.example.com.     60 IN A    127.0.0.1
 mc.example.com.       60 IN TXT  "gost=https://config.example.com/mc-gost/config.json;"
-config.example.com.   60 IN A    203.0.113.10   ; real public IP required
+config.example.com.   60 IN A    <PUBLIC_IP>   ; real public IP required; documentation ranges are rejected
 ```
 
 Rules:
 
-- Wildcard A for game names is accepted, for example `*.mc.example.com`.
-- Game name: A only, no AAAA, no SRV.
-- Config host: public A/AAAA, valid TLS certificate.
+- Wildcard A for game names is accepted, for example `*.mc.example.com`, but a
+  wildcard does not cover the zone apex; add an explicit A record for any apex
+  game hostname (as shown for `mc.example.com`).
+- Game name: A only (`127.0.0.1`), no AAAA, no SRV.
+- Config host: public A/AAAA, valid TLS certificate. Every resolved answer must
+  be public; mixed public/non-public answers are rejected.
 - Config host must not resolve to loopback. Keep it outside any wildcard A
-  record or give it an explicit public record.
+  record or give it an explicit public record that overrides the wildcard.
+- Do not use documentation/benchmarking ranges (for example `203.0.113.0/24`)
+  for the config host; the client's public-IP classifier rejects them. Replace
+  `<PUBLIC_IP>` with a real public address.
 - Some ISPs block loopback A answers; document the hosts-file fallback.
-- Use a short TTL (60 seconds) so key rotation and config changes propagate.
+- Use a short TTL (60 seconds) so key rotation and config changes propagate;
+  the client still uses a fixed 60-second discovery TTL.
 - TXT is per hostname; wildcard TXT is optional and provider-dependent.
 
 ### 10.2 Static config host
 
-- Serve JSON with `application/json`, `Cache-Control: max-age=60`.
+- Serve JSON with `application/json`, `Cache-Control: max-age=60` (the client
+  uses a fixed 60s TTL regardless of cache headers).
 - Configure HTTPS with a valid certificate.
 - No authentication or cookies.
 - The KCP key is public; do not treat the config as secret.
@@ -914,9 +1086,17 @@ Notes:
 The Minecraft upstream and its PROXY v2 configuration are external. The client
 contract is only:
 
-- the GOST forwarder must send PROXY v2 before the Minecraft bytes,
-- the upstream must accept the header or be configured with PROXY disabled by
-  the operator.
+- the GOST forwarder must send PROXY v2 before the Minecraft bytes (with the
+  IPv6/IPv4 + UDP/DGRAM fields described in §9.4),
+- the upstream must accept that PROXY v2 header (or sit behind the optional
+  companion that converts DGRAM to STREAM). Disabling PROXY parsing on the
+  upstream does not remove the header: if GOST still has `proxyProtocol: 2`,
+  the upstream would treat the header as Minecraft payload and the connection
+  would fail. To stop sending the header, the operator must remove
+  `proxyProtocol: 2` from the server-side GOST handler (losing real client IP
+  forwarding).
+- Only the GOST server (or companion proxy) should be allowed to connect to the
+  upstream; otherwise PROXY v2 source addresses are spoofable.
 
 No upstream deployment, upstream configuration, or server automation is a
 deliverable of this repository.
@@ -926,11 +1106,14 @@ deliverable of this repository.
 `mc-gost doctor <domain>`:
 
 - normalize and validate the hostname,
-- check A/AAAA (warn if not loopback),
+- check the game host's A answer is `127.0.0.1` (warn if not loopback or if any
+  AAAA record is present; v1 game hosts are A-only),
+- run the DNS-filter diagnostic (explicit doctor invocation always runs it,
+  independent of the startup opt-out setting),
 - fetch and parse TXT,
 - fetch and validate the config, including redirects,
-- resolve the tunnel endpoint and check it is public,
-- optionally open a KCP stream and close it,
+- resolve the tunnel endpoint and check every answer is public (mixed
+  public/non-public fails),
 - print redacted results and exit non-zero on failure.
 
 The doctor is client-side only. Server-side DNS/GOST/upstream checks are the
@@ -946,7 +1129,8 @@ operator's responsibility.
 - The app trusts a config only if it is served over HTTPS from the same
   registrable domain as the game hostname.
 - TXT is an unauthenticated pointer; it cannot inject the config body or key.
-- TLS certificate verification is mandatory.
+- TLS certificate verification is mandatory in normal mode (the desktop-only
+  developer mode exception is §11.9).
 
 ### 11.2 What the KCP key means
 
@@ -959,35 +1143,42 @@ operator's responsibility.
 ### 11.3 SSRF
 
 - Config fetch:
-  - HTTPS/443 only,
+  - HTTPS/443 only in normal mode,
   - same eTLD+1 on every redirect hop,
   - no userinfo/fragments/IP literals,
-  - dial-time public IP filtering,
+  - dial-time resolution and reject-any policy: every resolved answer must be
+    public; any non-public answer rejects the whole lookup before dialing,
   - no environment proxy,
   - no redirects to private resources.
 - Tunnel endpoint:
-  - public IP only,
-  - dial-time filtering,
-  - self-connect detection,
+  - public resolved addresses only,
+  - dial-time reject-any public-IP check (mixed public/non-public fails),
+  - loopback endpoint detection with the "tunnel endpoint points at this app"
+    diagnostic,
   - no loopback/private/LAN default.
 - Wildcard A:
   - accepted for game hostnames,
-  - config/tunnel hosts under the wildcard that resolve to loopback are
-    rejected with an explanatory error.
+  - config/tunnel hosts under the wildcard that resolve to loopback (or mix
+    loopback with public answers) are rejected with an explanatory error.
 - Startup DNS-filter diagnostic:
-  - resolves public loopback names through the system resolver,
+  - resolves the five named public loopback names through the system resolver
+    unless opted out (desktop `dnsFilterCheck`, headless `--dns-filter-check=false`,
+    mod `headless.dnsFilterCheck=false`),
   - desktop warns dismissably; headless logs a warning if they are blocked or
     non-loopback,
-  - does not change the listener, config fetch, or tunnel state.
-  - Separate from the public-IP classifier, which rejects loopback endpoints
+  - does not change the listener, config fetch, or tunnel state,
+  - separate from the public-IP classifier, which rejects non-public endpoints
     at dial time.
 - Upstream target:
   - fixed by the external forwarder; never client-controlled.
+- Upstream PROXY v2 trust:
+  - only the GOST server or companion proxy may connect to the upstream.
 
 ### 11.4 DDoS and abuse
 
-- Desktop listener is loopback-only; any local process can still connect.
-- Global/per-domain connection caps.
+- The listener is loopback-only in both variants; any local process can still
+  connect.
+- Global/per-hostname connection caps.
 - Status-ping token bucket.
 - Discovery singleflight and caching.
 - Bounded logs and caches.
@@ -1003,6 +1194,8 @@ operator's responsibility.
 - The tunnel operator can see and modify game traffic.
 - Real client IPs are forwarded via PROXY v2 by design.
 - No telemetry.
+- The startup DNS-filter diagnostic performs five DNS lookups for well-known
+  public test names unless opted out; opt-out queries are not sent.
 - Logs are local; keys and payloads are not logged.
 
 ### 11.6 Logging and interfaces
@@ -1011,13 +1204,16 @@ operator's responsibility.
 - Render untrusted hostnames/log text as text, not HTML.
 - Desktop CSP and local-only assets. There is no headless HTTP interface.
 - Desktop has no generic URL-fetch or command-execution bindings.
-- Desktop settings files are 0600 and written atomically.
+- Desktop settings files are 0600 on POSIX (Windows mode bits are not ACLs)
+  and written atomically.
+- Desktop log files rotate at 5 MiB with 3 backups; log lines are capped at
+  4 KiB.
 - Headless logs to stderr only; there is no log ring or log file. When launched
   by the mod, stderr is forwarded to SLF4J. Minecraft packet payloads are never
   logged.
-- Headless does not read or write `settings.json`. Its listen port and
-  overrides come only from validated command-line flags supplied by the mod or
-  by the user.
+- Headless does not read or write `settings.json`. Its listen port, overrides,
+  DNS-filter opt-out, and stdin-watch behavior come only from validated
+  command-line flags supplied by the mod or by the user.
 - Override inputs cannot change server-authoritative fields; they are parsed
   strictly, clamped, and merged by the existing config code.
 
@@ -1026,33 +1222,38 @@ operator's responsibility.
 | Resource | Limit |
 |---|---|
 | First frame | 4 KiB |
-| Host string | 1024 |
+| Raw host field | 1024 UTF-8 bytes |
+| Normalized hostname | 253 ASCII chars; labels 63 |
 | Legacy host | 255 UTF-16 units |
 | TXT payload | 4 KiB / 16 records |
 | Config body | 64 KiB |
 | Config URL | 2048 |
 | Redirects | 3 |
-| Config fetch budget | 10 s |
-| DNS lookup | 2 s |
+| Config fetch budget | 10 s total (DNS 2 s, TLS 3 s, headers 4 s subordinate) |
 | HTTP header timeout | 4 s |
-| Handshake timeout | 5 s |
-| KCP dial | 5-10 s |
+| Handshake timeout | 5 s (including follow-up status/ping) |
+| KCP dial / first stream | 5 s / 10 s |
 | Active connections | 256 |
-| Per-domain connections | 64 |
-| Status pings | 1/s burst 3 per domain; 50/s global |
+| Per-hostname connections | 64 |
+| Status pings | 1/s burst 3 per hostname; 50/s burst 50 global; 1024 host buckets |
+| Discovery lookup bucket | 10/s, burst 5 global |
 | Synthetic status JSON | 4 KiB |
-| Startup DNS-filter diagnostic | 2 s, warning only |
+| Startup DNS-filter diagnostic | 5 probes, 2 s total, warning only; opt-out available |
 | Headless stats log interval | 60 s |
-| Config cache | 256 entries, 60 s |
-| Negative cache | 15 s |
-| Tunnel cache | 8 entries, 10 min idle |
+| Discovery cache | 256 entries total (positive + negative); 60 s / 15 s TTL |
+| Tunnel cache | 8 generations, 10 min idle; active overflow force-closes oldest tainted |
+| Proxy shutdown handler wait | 3 s |
 | Log ring | 2000 entries x 4 KiB (desktop) |
-| KCP key | 256 bytes |
+| Desktop log file | 5 MiB x 3 backups |
+| Desktop settings file | 64 KiB |
 | Headless override argument | 4 KiB |
+| KCP key | 256 bytes |
 | Mod config file | 64 KiB |
 | Mod manifest | 16 KiB |
-| Downloaded binary | 64 MiB; 10 s connect, 2 min total |
-| Child shutdown wait | 5 s, then forced termination |
+| Mod download redirects | 3 |
+| Missing-binary notice | 5 sends; first immediately, 60 s between sends |
+| Downloaded binary | 64 MiB; 10 s connect, 2 min total, shared across redirects |
+| Child shutdown wait | 5 s shared total budget, then forced termination |
 
 ### 11.8 Mod launcher and downloader
 
@@ -1068,30 +1269,53 @@ operator's responsibility.
   `<os>.<arch>` binaries. The manifest is read-only build output; the mod never
   accepts download URLs from user config.
 - The downloader uses HTTPS with normal certificate verification and no HTTP
-  downgrade, enforces timeouts and the size cap, verifies SHA-256 in a single
-  streaming pass, writes a temporary file, and only then installs it. POSIX
-  binaries get owner-execute permission. No unverified file is executed.
+  downgrade, allows only port 443, rejects userinfo/fragments, allows only
+  `github.com` and `*.githubusercontent.com` hosts, follows at most 3 HTTPS
+  redirects with the same URL checks on every hop, and applies one total
+  deadline across all hops. It enforces timeouts and the size cap, verifies
+  SHA-256 in a single streaming pass, writes a temporary file, and only then
+  installs it. POSIX binaries get owner-execute permission. No unverified file
+  is executed.
 - During a binary download, the mod logs progress every 10 seconds or every 10%
   of the declared Content-Length, whichever comes first. When the total size is
   unknown, it logs downloaded bytes every 10 seconds.
 - The cache lives under the OS user cache directory, keyed by release tag and
   checksum so an upgrade does not overwrite a running executable. A
-  `FileChannel` lock serializes downloads across concurrent launches.
+  `FileChannel` lock serializes downloads across concurrent launches. Old
+  tag/checksum cache entries are not deleted automatically (operators can prune
+  the cache directory).
 - The mod reads `config/mc-gost.properties`, auto-creating defaults if missing:
-  `enabled=true`, `headless.listenPort=25565`, and blank KCP override keys.
-  Only explicit values are serialized into the headless `--overrides` JSON.
-  Invalid syntax or an invalid listen port logs an error and does not launch.
-  Out-of-range tuning values are clamped by the Go binary. Changes require
-  restarting Minecraft.
-- `enabled=false` does nothing. The mod only launches the headless binary; it
-  never downloads or launches desktop.
-- The mod runs startup/download off the game thread on a daemon thread. It
-  keeps the child's stdin pipe open, starts the binary with `--watch-stdin`,
-  merges stdout/stderr into SLF4J, and never starts a second copy after an
-  unexpected exit. The JVM shutdown hook closes the stdin pipe first, waits up
-  to the bounded timeout for a clean exit, then calls `destroy()` /
-  `destroyForcibly()`. If the JVM dies abruptly, the OS closes the pipe and the
-  child exits through its stdin watcher.
+  `enabled=true`, `missingBinary=ask`, `headless.listenPort=25565`,
+  `headless.dnsFilterCheck=true`, and blank KCP override keys. The file is
+  bounded to 64 KiB and strict UTF-8 (an optional BOM is accepted); the Java
+  properties syntax is parsed strictly and duplicate or unknown keys fail.
+  Values are validated: `true`/`false` (case-insensitive) for booleans,
+  `ask`/`allow`/`deny` for `missingBinary`, and integer syntax for port and
+  tuning overrides. Wrong types, invalid syntax, an invalid `missingBinary`
+  value, or an invalid listen port logs an error and does not launch.
+  Out-of-range numeric tuning values are passed through and clamped by the Go
+  binary. Only explicit override values are serialized into the headless
+  `--overrides` JSON; `headless.dnsFilterCheck=false` adds
+  `--dns-filter-check=false`. Changes require restarting Minecraft.
+- `enabled=false` does nothing. A valid cached binary launches in every
+  `missingBinary` mode. When the binary is missing or fails SHA-256
+  verification, `ask` verifies the cache only, logs a multi-line WARN block
+  with the reason, target path, expected SHA-256, pinned download URL, config
+  file path, and instructions to set `allow`, install manually, or set `deny`,
+  5 times with the first log immediately and 60 seconds between sends, then
+  skips launch without downloading. `allow` downloads, verifies, installs, and
+  launches automatically. `deny` skips launch without downloading or logging
+  the detailed notice. The mod never downloads or launches desktop.
+- The mod runs startup, cache inspection, notice repeats, and downloads off the
+  game thread on a daemon thread. The shutdown hook interrupts an in-progress
+  notice delay and cancels an in-progress download, removing its temporary
+  file without installing after shutdown. It keeps the child's stdin pipe open,
+  starts the binary with `--watch-stdin`, merges stdout/stderr into SLF4J, and
+  never starts a second copy after an unexpected exit. The JVM shutdown hook
+  closes the stdin pipe first and shares one overall 5-second budget across
+  the shutdown stages, then calls `destroy()` / `destroyForcibly()`. If the JVM
+  dies abruptly, the OS closes the pipe and the child exits through its stdin
+  watcher.
 
 ### 11.9 Desktop-only developer mode
 
@@ -1102,18 +1326,25 @@ development. Headless has no flag or configuration for it.
 - Enabled from the UI by entering a hard-coded password stored only in the
   desktop application package. The password is public and is not a security
   boundary; it only guards against accidental activation.
-- While active, the following policy checks log a developer-mode warning and
-  continue instead of blocking: config URL HTTPS/443/same-site/userinfo/
-  fragment/IP-host rules, TLS certificate verification, non-public tunnel
-  endpoint hosts and IP literals, and non-public resolved addresses during
-  config or tunnel dialing.
+- While active, the following normal-mode policy checks log a developer-mode
+  warning and continue instead of blocking:
+  - config URL must be HTTPS and port 443 (so developer mode permits `http` and
+    non-443 ports with warnings),
+  - same-site, userinfo, fragment, and IP-literal config-host rules,
+  - TLS certificate verification,
+  - non-public tunnel endpoint hosts and endpoint IP literals,
+  - non-public resolved addresses (including mixed answers) during config or
+    tunnel dialing.
 - Structural validation remains fail-closed: malformed URLs or JSON, unknown
-  config fields, invalid ranges, unsupported URL schemes, redirect limits,
-  fetch/dial timeouts, size caps, KCP metadata requirements, and connection
-  limits remain enforced.
-- The UI shows a persistent warning banner while active. Disabling it or
-  restarting clears discovery and tunnel caches so strict policy applies to
-  subsequent work. In-flight connections may finish under the old policy.
+  config fields, invalid ranges, redirect limits, fetch/dial timeouts, size
+  caps, KCP metadata requirements, connection limits, and URL schemes other
+  than `http`/`https` remain enforced.
+- Enabling developer mode clears discovery and tunnel caches. The UI shows a
+  persistent warning banner while active. Disabling it or restarting clears
+  discovery and tunnel caches and bumps the discovery generation so in-flight
+  fetch results from developer mode are discarded rather than cached; strict
+  policy applies to subsequent work. In-flight connections may finish under
+  the old policy. Restarting always restores strict policy.
 - Violations are logged as `developer mode:` warnings and remain visible in the
   desktop log.
 
@@ -1125,15 +1356,18 @@ development. Headless has no flag or configuration for it.
 
 Keep it simple:
 
-- State: Starting / Waiting / Connecting / Connected / Paused / Error.
+- State: Starting / Waiting / Connecting / Connected / Paused / Stopped / Error.
 - Listening address.
 - Last hostname.
-- Tunnel endpoint.
+- Tunnel endpoint and read-only effective crypt/mode/MTU; key masked.
 - Active connection count.
 - Last error, redacted.
-- Retry / pause / resume.
+- Retry / pause / resume. Pause closes the listener (active connections
+  continue) and Resume rebinds it; Retry clears discovery/tunnel caches and
+  retries a failed bind.
 - A dismissable warning banner if the startup DNS-filter diagnostic detects
   resolver/router rebinding protection. Dismissing it changes nothing else.
+  The startup diagnostic can be disabled in settings (default enabled).
 - A first-ping "connecting" status is served by the proxy; the UI may show the
   same state.
 
@@ -1144,17 +1378,25 @@ Keep it simple:
 - Tunnel dial/close, duration, bytes.
 - GOST errors via an adapter.
 - Levels, text filter, pause auto-scroll, copy, clear, open log folder.
-- Bounded ring and rotating file.
+- Bounded ring (2000 entries x 4 KiB) and rotating file (5 MiB x 3 backups,
+  4 KiB line cap).
 
 ### 12.3 Desktop advanced settings
 
 - User overrides with min/max/default hints.
-- Presets: Default, Lossy, Low-latency.
+- Presets: Default (all overrides blank = server values), Lossy, Low-latency.
+  Presets set only user-overridable fields; server-authoritative fields remain
+  read-only.
 - Read-only server-authoritative values after discovery; key masked.
 - Listen port.
 - Start minimized (the app keeps running; no tray icon).
+- Startup DNS check checkbox (`dnsFilterCheck`, default enabled; persisted;
+  skipping disables only the five startup probe lookups and their warning).
 - Clear caches / retry.
 - Doctor.
+- Persisted settings (`settings.json`): `listenPort`, `overrides`,
+  `startMinimized`, `dnsWarningDismissed`, `dnsFilterCheck`, `lastHost`;
+  bounded 64 KiB, strict JSON, atomic write, 0600 on POSIX.
 
 ### 12.4 Desktop background behavior
 
@@ -1182,9 +1424,12 @@ Keep it simple:
   - `--listen-port <1-65535>` (default 25565);
   - `--overrides <json object>` containing only the user-overridable keys from
     8.3 (default: no overrides);
-  - `--watch-stdin` (exit when stdin reaches EOF or errors).
-- Invalid flags, malformed override JSON, unknown override keys, and invalid
-  ports fail before binding, log a clear error, and exit nonzero.
+  - `--watch-stdin` (exit when stdin reaches EOF or errors);
+  - `--dns-filter-check[=true|false]` (default true; false skips the startup
+    DNS-filter probe lookups and warning).
+- Invalid flags, malformed override JSON, unknown override keys, invalid
+  ports, and invalid boolean flag values fail before binding, log a clear
+  error, and exit nonzero.
 - Logs go to stderr with the existing redaction. There is no log ring or log
   file in this variant. Every 60 seconds it logs a one-line `stats:` snapshot
   with proxy connection counters, tunnel/session counters, and KCP counters;
@@ -1197,7 +1442,9 @@ Keep it simple:
 - On `SIGINT`/`SIGTERM`, or stdin EOF/error with `--watch-stdin`, stop
   accepting, close active connections and tunnels, and exit 0. Startup and bind
   errors exit nonzero.
-- `doctor` remains available in the headless binary.
+- `doctor` remains available as the `doctor <domain>` subcommand in the
+  headless binary; it always runs the DNS-filter diagnostic and ignores the
+  startup opt-out.
 - Standalone users set the same flags directly; when launched by the mod, the
   mod supplies them from `config/mc-gost.properties`.
 
@@ -1207,8 +1454,10 @@ Keep it simple:
 
 ```properties
 enabled=true
+missingBinary=ask
 
 headless.listenPort=25565
+headless.dnsFilterCheck=true
 headless.mtu=
 headless.sndwnd=
 headless.rcvwnd=
@@ -1221,11 +1470,21 @@ headless.dscp=
 ```
 
 - `enabled` defaults to `true`. `enabled=false` disables download and launch.
+- `missingBinary` defaults to `ask`: if the cached binary is missing or fails
+  verification, log the actionable notice (immediately, then 4 more times 60
+  seconds apart) and skip launch without downloading. `allow` downloads,
+  verifies, installs, and launches automatically. `deny` skips launch without
+  the detailed notice.
+- `headless.dnsFilterCheck` defaults to true (blank/absent also true); explicit
+  `false` passes `--dns-filter-check=false` to the headless binary. Invalid
+  boolean values fail config parsing and do not launch.
 - Blank override values mean "use the server value". Explicit numbers/booleans
-  are passed in `--overrides`; the Go binary clamps ranges.
+  are passed in `--overrides`; the Go binary clamps numeric ranges. Malformed
+  values, unknown keys, duplicate keys, and wrong types fail config parsing and
+  do not launch.
 - These keys configure only the mod-launched headless process. Desktop is not
-  launched by the mod and keeps its overrides and listen port in the desktop UI
-  and `settings.json`.
+  launched by the mod and keeps its overrides, listen port, and DNS-check
+  setting in the desktop UI and `settings.json`.
 - The file is read once at startup; changes take effect on the next Minecraft
   launch. There is no live reload and no UI for editing it.
 
@@ -1251,13 +1510,15 @@ Protocol versions:
 
 Cases:
 
-- 26.4 query properties, `_id`, `_o`, `id@host`, 1024 host, 1025 reject.
+- 26.4 query properties, `_id`, `_o`, `id@host`, 1024-byte host, 1025-byte
+  reject, and multibyte hosts ≤1024 characters but >1024 UTF-8 bytes rejected.
 - Forge FML/FML2/FML3/FORGE, NeoForge, Fabric.
 - Bungee forwarded host, TCPShield suffix/prefix.
-- Legacy 1.6 ping.
-- Malformed VarInts, negative/oversized lengths, truncation, invalid UTF-8,
-  NUL injection, IP literals, trailing dots, IDN.
-- Fuzz parsers with allocation and panic assertions.
+- Legacy 1.6 ping; no synthetic response and close when uncached.
+- Malformed VarInts, negative/oversized lengths, negative next state,
+  truncation, invalid UTF-8, NUL injection, IP literals, trailing dots, IDN.
+- Fuzz targets for handshake, TXT, URL, config JSON, and overrides JSON with
+  allocation and panic assertions.
 
 Discovery:
 
@@ -1265,24 +1526,39 @@ Discovery:
 - Same-domain redirect allowed.
 - Cross-domain redirect rejected.
 - HTTP downgrade rejected.
+- Non-443 port, userinfo, fragment, and IP-literal redirects rejected.
 - Private/loopback redirect rejected.
 - Redirect loop and >3 redirects rejected.
 - Relative Location.
-- DNS rebinding: first public, then private; dial-time filter must reject.
+- DNS rebinding: public answer then private answer on a later resolution must be
+  rejected at dial time.
+- Mixed public + non-public answers rejected before any dial (strict reject-any
+  policy); all-public candidates dial normally; developer mode warns and
+  continues.
 - Public loopback names (`localtest.me`, `lvh.me`, `127.0.0.1.nip.io`,
   `127-0-0-1.sslip.io`, `localhost.direct`) rejected as config/tunnel targets.
 - Wildcard-A game host accepted; config/tunnel host under the wildcard that
   resolves to loopback rejected with a clear error.
 - Startup DNS-filter diagnostic: blocked/failed loopback-name lookups produce
   a dismissable desktop warning and a headless log warning; listener, config,
-  and tunnel work continue normally.
+  and tunnel work continue normally. All five exact probes share one 2s
+  deadline; any non-`127.0.0.1` or AAAA answer fails the diagnostic.
+- Opt-out: desktop `dnsFilterCheck=false`, headless
+  `--dns-filter-check=false`, and mod `headless.dnsFilterCheck=false` perform
+  no probe lookup and emit no warning; explicit `doctor` still runs it.
 - eTLD+1 table including private suffixes.
-- Oversized/slow/compressed responses.
+- Oversized/slow/compressed responses; cache headers do not change fixed 60s
+  TTL.
 - Unknown JSON fields and out-of-range values.
-- Synthetic first-ping status response: framing, bounded JSON, pong, close, and
-  no synthetic login/transfer response.
-- Warning dismissal: dismissing the DNS-filter warning does not alter the
-  listener, cache, or tunnel state.
+- Synthetic first-ping status across protocol versions including 26.4: framing,
+  bounded JSON, pong, close, follow-up deadline, and no synthetic
+  login/transfer response.
+- Warning dismissal and opt-out: dismissing the DNS-filter warning does not
+  alter the listener, cache, or tunnel state; disabling the check clears a
+  current warning and skips future probe queries.
+- Desktop no-tray behavior: minimize keeps the proxy running; closing the
+  window quits and releases the listener; pause keeps active connections, resume
+  rebinds; port conflict/rebind; settings atomic write and bounds; log rotation.
 
 Config:
 
@@ -1294,6 +1570,11 @@ Config:
 - Headless CLI override JSON: absent vs explicit zero/false, unknown keys,
   wrong types, trailing data, oversized input, and clamping.
 - Headless logging redaction through the stderr writer.
+- Config/override strictness: null optional vs required behavior, duplicate
+  keys, server-reject vs override-clamp, and mode preset expansion.
+- Developer mode: enabling/disabling clears caches and discards in-flight fetch
+  results; headless has no developer-mode flag; HTTP allowed with warning in
+  developer mode and other schemes rejected.
 
 ### 13.2 Headless and mod launcher
 
@@ -1314,8 +1595,12 @@ Headless:
 - Integration: start the built headless binary with a pipe on stdin, confirm
   the listener, close the pipe, assert exit 0, listener closed, and active
   connections closed. Repeat with `SIGTERM` and with an already-closed stdin.
+- Headless tests: `--dns-filter-check=false` skips probe lookups and warning;
+  parse defaults and invalid boolean values covered.
 - The built Linux headless binary has no GTK, WebKit, X11, or Wayland dynamic
   dependencies and no embedded frontend assets.
+- `go test ./internal/... ./e2e/... ./cmd/proxyprotov2udp-to-tcp` includes the
+  optional companion package.
 
 Mod launcher (plain JUnit, no Minecraft):
 
@@ -1325,13 +1610,22 @@ Mod launcher (plain JUnit, no Minecraft):
   the six expected `<os>.<arch>` headless SHA-256 values.
 - OS/arch mapping including amd64/x86_64, aarch64, Windows/macOS/Linux names,
   and unsupported platforms.
-- Properties defaults and auto-creation; invalid listen port; blank values
-  omitted; explicit zero/false preserved in `--overrides`.
+- Properties defaults and auto-creation (`headless.dnsFilterCheck=true`);
+  `missingBinary` defaults and invalid values; invalid listen port; blank values
+  omitted; explicit zero/false preserved in `--overrides`;
+  `headless.dnsFilterCheck=false` emits `--dns-filter-check=false`; invalid
+  DNS-check boolean and unknown/duplicate keys fail closed.
+- Missing-binary handling: cache inspection without download; `ask` logs the
+  path, checksum, pinned URL, and config instructions 5 times (first
+  immediately, 60 seconds between sends) and skips launch; `deny` skips without
+  the notice; `allow` downloads; a valid cache launches in every mode; shutdown
+  interrupts notice repeats and cancels downloads without installing.
 - The mod never requests or accepts a desktop binary asset name.
 - Installer: cache hit, missing download, lock serialization, temporary file,
   checksum match, checksum mismatch (never installed or executed), size cap,
-  timeout, HTTP/downgrade rejection, POSIX execute bit, and progress logging
-  every 10% or 10 seconds (whichever comes first), including unknown size.
+  timeout, HTTP downgrade/host-allowlist/port/userinfo/fragment rejection,
+  redirect cap, POSIX execute bit, and progress logging every 10% or 10 seconds
+  (whichever comes first), including unknown size.
 - Fail-cleanly tests inject failures at each stage and assert no `Throwable`
   escapes the entrypoint/bootstrap or worker and no process is started.
 - Supervisor test with a fake child: stdout/stderr lines forwarded, stdin stays
@@ -1355,12 +1649,13 @@ No real Minecraft client required.
   - status, login, transfer,
   - 26.4 properties/SRV/`_id`,
   - Forge markers preserved,
-  - legacy ping,
-  - PROXY v2 bytes,
+  - legacy ping (including uncached ping closing without synthetic data),
+  - PROXY v2 bytes (including IPv4/UDP family/proto and source/destination),
   - wrong KCP key,
   - tunnel/upstream down,
-  - redirect same-domain/cross-domain,
-  - cache hit counts,
+  - mixed public/non-public DNS answers rejected before dialing,
+  - redirect same-domain/cross-domain/non-443/userinfo/fragment/IP-literal,
+  - cache hit counts and fixed TTL ignoring cache headers,
   - status throttle,
   - config rotation,
   - shutdown with active connections.
@@ -1377,8 +1672,12 @@ No real Minecraft client required.
   drop/blackhole, then start a login. The login must create a fresh session
   immediately; the tainted entry must not be reused; the old stream must be
   allowed to drain and close.
-- At most one healthy and one draining generation per config; bounded total
-  entries; no socket/goroutine leaks after drain.
+- At most one healthy generation per config; multiple tainted draining
+  generations are allowed within the global 8-generation bound. When the cache
+  is full, force-closing the oldest tainted generation drops its active streams
+  so new logins proceed; when all entries are active healthy generations, the
+  new dial fails with a cache-full error. No socket/goroutine leaks after
+  drain/shutdown.
 
 ### 13.5 Real-client acceptance
 
@@ -1431,8 +1730,8 @@ No archives, installers, or `.app` bundles.
    failed jobs). Resolve Maven Central through Google's mirror with Central
    fallback and bounded retries.
 3. `npm ci`, generate Wails bindings, `npm run build` once.
-4. `go test ./internal/... ./e2e/...`; `go test -tags headless ./cmd/mc-gost`;
-   Java mod unit tests.
+4. `go test ./internal/... ./e2e/... ./cmd/proxyprotov2udp-to-tcp`;
+   `go test -tags headless ./cmd/mc-gost`; Java mod unit tests.
 5. `go test -race ./internal/...`; fuzz smoke.
 6. `go vet`, `staticcheck`, and `govulncheck`, including the headless build.
 7. Cross-compile all 12 raw binaries with `CGO_ENABLED=0`, `-trimpath`, and
@@ -1472,7 +1771,8 @@ No archives, installers, or `.app` bundles.
 - `internal/ui` and embedded frontend assets are desktop-only. A headless build
   must fail the dependency check if a Wails or frontend package is linked.
 - Linux desktop uses GTK4 + WebKitGTK 6.0 only. Do not add a GTK3 build target.
-- Windows builds use `-H windowsgui`; `doctor` keeps its parent-console attach.
+- Windows builds use `-H windowsgui`; the desktop build's `doctor` attaches to
+  its parent console, while headless never attaches to a console.
 - macOS desktop binaries are unsigned and run as plain executables without an
   app bundle; the mod launches only the headless variant.
 
@@ -1499,7 +1799,7 @@ No archives, installers, or `.app` bundles.
 | 3. Desktop UI | 1 week | Status, log, advanced, window state, single instance, port conflict |
 | 4. Headless CLI and mod | 1 week | Pure-Go headless flags/stdin lifecycle, universal JAR config/downloader/supervisor, Java tests |
 | 5. Hardening | 3-5 days | Race/leaks/soak, redaction, key rotation, DNS-filter diagnostic, docs |
-| 6. CI/release | 2-3 days | 12 raw binaries + mod JAR + checksums, headless smoke, Windows/macOS smoke, release workflow |
+| 6. CI/release | 2-3 days | 12 raw binaries + mod JAR + checksums, headless smoke, manual Windows/macOS smoke, release workflow |
 | 7. Beta | 1 week | Real clients/servers, Fabric/NeoForge clients, Windows/Linux/macOS smoke, setup docs |
 
 Realistic estimate: 6-7 weeks for one experienced developer.
@@ -1553,9 +1853,27 @@ Defaults chosen for v1:
 - Status pings: throttle + cache + synthetic "connecting" response for the
   first ping.
 - Startup: DNS-filter diagnostic only; desktop shows a dismissable banner and
-  headless logs a warning; normal startup continues.
+  headless logs a warning; normal startup continues. Opt-out for privacy:
+  desktop `dnsFilterCheck=false`, headless `--dns-filter-check=false`, mod
+  `headless.dnsFilterCheck=false`; `doctor` still runs the check explicitly.
+- Public-IP policy: every resolved answer must be public; mixed
+  public/non-public answers reject the whole lookup before dialing (desktop
+  developer mode warns and continues).
+- Discovery/config TTLs: fixed 60s positive / 15s negative; cache headers are
+  ignored.
+- Raw host cap: 1024 UTF-8 bytes including 26.4 properties and forwarding data.
+- Legacy 1.6 ping: never synthetic; forward if cached, otherwise start
+  discovery and close.
+- Tunnel cache overflow: force-close the oldest tainted active generation;
+  fail only when all entries are active healthy/opening generations.
+- Developer mode: desktop-only, session-only; keeps normal HTTPS-only behavior
+  except that it logs warnings and continues for HTTP, non-443 ports,
+  same-site, userinfo/fragment/IP-host, TLS verification, and non-public
+  endpoint/address rules; other URL schemes remain rejected.
 - Upstream: external and out of scope; client contract is PROXY v2 from the
-  GOST forwarder.
+  GOST forwarder (IPv4/IPv6 + UDP/DGRAM); optional
+  `cmd/proxyprotov2udp-to-tcp` companion converts to TCP/STREAM and is built
+  separately, not part of the 12 release binaries.
 - Transport: KCP only; define an internal transport interface for a future
   TLS/WS fallback, but do not implement it in v1.
 - No per-user auth; document public-key model.
@@ -1568,8 +1886,9 @@ Defaults chosen for v1:
 
 Still worth confirming before implementation:
 
-- Should the startup DNS-filter diagnostic be opt-out for privacy (it performs
-  one external DNS lookup)?
+- None. The design audit on 2026-12-27 resolved the mixed-DNS, legacy-ping,
+  tunnel-overflow, HTTPS/developer-mode, TTL, host-byte-limit, and DNS-filter
+  opt-out questions above.
 
 ---
 

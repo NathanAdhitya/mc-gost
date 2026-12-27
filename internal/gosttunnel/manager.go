@@ -294,8 +294,8 @@ func (m *Manager) healthyLocked(fingerprint string) *entry {
 func (m *Manager) newEntryLocked(fingerprint, endpoint string, c *creation) (*entry, error) {
 	m.trimLocked(time.Now())
 	for len(m.entries) >= m.maxEntries {
-		if !m.evictOneLocked(time.Now()) {
-			return nil, fmt.Errorf("gosttunnel: tunnel cache full (%d active generations)", m.maxEntries)
+		if !m.evictOneLocked(time.Now()) && !m.forceCloseOldestTaintedLocked() {
+			return nil, fmt.Errorf("gosttunnel: tunnel cache full (%d active healthy generations)", m.maxEntries)
 		}
 	}
 	m.generation++
@@ -365,6 +365,30 @@ func (m *Manager) evictOneLocked(now time.Time) bool {
 	delete(m.entries, victim)
 	victim.base.Close()
 	m.logger.Debugf("tunnel: evicted generation %d (%s) for %s", victim.generation, victim.health, victim.endpoint)
+	return true
+}
+
+// forceCloseOldestTaintedLocked drops the oldest tainted generation even when
+// active streams still reference it. Closing its base sockets forces those
+// streams to fail so the cache cannot stay pinned forever by dead sessions.
+func (m *Manager) forceCloseOldestTaintedLocked() bool {
+	var victim *entry
+	for e := range m.entries {
+		if e.health != healthTainted {
+			continue
+		}
+		if victim == nil || e.generation < victim.generation {
+			victim = e
+		}
+	}
+	if victim == nil {
+		return false
+	}
+	active := victim.activeStreams.Load()
+	delete(m.entries, victim)
+	victim.base.Close()
+	m.logger.Warnf("tunnel: force-closed oldest tainted generation %d for %s with %d active stream(s) to make room",
+		victim.generation, victim.endpoint, active)
 	return true
 }
 

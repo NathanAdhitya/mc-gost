@@ -54,7 +54,12 @@ public final class LaunchController {
 
         Path cacheDir() throws Exception;
 
+        BinaryInstaller.CacheInspection inspectBinary(BuildManifest manifest, TargetPlatform platform, Path cacheDir)
+                throws Exception;
+
         Path installBinary(BuildManifest manifest, TargetPlatform platform, Path cacheDir) throws Exception;
+
+        void logMissingBinaryNotice(MissingBinaryNotice notice) throws Exception;
 
         Process startChild(Path binary, ModConfig config) throws Exception;
 
@@ -106,12 +111,26 @@ public final class LaunchController {
             }
 
             @Override
+            public BinaryInstaller.CacheInspection inspectBinary(
+                    BuildManifest manifest, TargetPlatform platform, Path cacheDir) throws Exception {
+                // Construct the installer on the background launch thread, not
+                // while Minecraft is still loading mods on the game thread.
+                BinaryInstaller installer = new BinaryInstaller(ReleaseDownloader.createDefault(), log);
+                return installer.inspect(manifest, platform, cacheDir);
+            }
+
+            @Override
             public Path installBinary(BuildManifest manifest, TargetPlatform platform, Path cacheDir)
                     throws Exception {
                 // Construct the downloader on the background launch thread, not
                 // while Minecraft is still loading mods on the game thread.
                 BinaryInstaller installer = new BinaryInstaller(ReleaseDownloader.createDefault(), log);
                 return installer.install(manifest, platform, cacheDir);
+            }
+
+            @Override
+            public void logMissingBinaryNotice(MissingBinaryNotice notice) throws Exception {
+                notice.logRepeated(log);
             }
 
             @Override
@@ -213,8 +232,30 @@ public final class LaunchController {
             return;
         }
         Path cacheRoot = Objects.requireNonNull(dependencies.cacheDir(), "cache directory is not set");
-        Path binary = Objects.requireNonNull(
-                dependencies.installBinary(manifest, platform, cacheRoot), "installer returned no binary path");
+        Path binary;
+        if (config.missingBinary() == MissingBinaryAction.ALLOW) {
+            binary = Objects.requireNonNull(
+                    dependencies.installBinary(manifest, platform, cacheRoot), "installer returned no binary path");
+        } else {
+            BinaryInstaller.CacheInspection inspection = Objects.requireNonNull(
+                    dependencies.inspectBinary(manifest, platform, cacheRoot), "binary inspector returned no result");
+            if (inspection.valid()) {
+                binary = inspection.target();
+                log.infoSafely("mc-gost: using cached headless binary at " + binary + " (SHA-256 verified)");
+            } else if (config.missingBinary() == MissingBinaryAction.DENY) {
+                log.infoSafely("mc-gost: headless binary unavailable and missingBinary=deny; skipping launch");
+                return;
+            } else {
+                if (isShuttingDown()) {
+                    log.infoSafely("mc-gost: shutdown requested before launch");
+                    return;
+                }
+                MissingBinaryNotice notice = new MissingBinaryNotice(
+                        manifest, platform, inspection, configDir.resolve(ModConfig.FILE_NAME));
+                dependencies.logMissingBinaryNotice(notice);
+                return;
+            }
+        }
         if (isShuttingDown()) {
             log.infoSafely("mc-gost: shutdown requested before launch");
             return;

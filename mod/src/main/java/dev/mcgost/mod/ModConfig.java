@@ -41,8 +41,8 @@ public final class ModConfig {
     private static final Set<String> KNOWN_KEYS = knownKeys();
 
     private static String defaultContent() {
-        StringBuilder out = new StringBuilder("enabled=true\n\nheadless.listenPort=");
-        out.append(DEFAULT_LISTEN_PORT).append('\n');
+        StringBuilder out = new StringBuilder("enabled=true\nmissingBinary=ask\n\nheadless.listenPort=");
+        out.append(DEFAULT_LISTEN_PORT).append("\nheadless.dnsFilterCheck=true\n");
         for (String key : OVERRIDE_KEYS) {
             out.append("headless.").append(key).append("=\n");
         }
@@ -52,7 +52,9 @@ public final class ModConfig {
     private static Set<String> knownKeys() {
         Set<String> keys = new HashSet<>();
         keys.add("enabled");
+        keys.add("missingBinary");
         keys.add("headless.listenPort");
+        keys.add("headless.dnsFilterCheck");
         for (String key : OVERRIDE_KEYS) {
             keys.add("headless." + key);
         }
@@ -60,13 +62,22 @@ public final class ModConfig {
     }
 
     private final boolean enabled;
+    private final MissingBinaryAction missingBinary;
     private final int listenPort;
+    private final boolean dnsFilterCheck;
     private final Map<String, Object> overrides;
     private final String overridesJson;
 
-    private ModConfig(boolean enabled, int listenPort, Map<String, Object> overrides) {
+    private ModConfig(
+            boolean enabled,
+            MissingBinaryAction missingBinary,
+            int listenPort,
+            boolean dnsFilterCheck,
+            Map<String, Object> overrides) {
         this.enabled = enabled;
+        this.missingBinary = missingBinary;
         this.listenPort = listenPort;
+        this.dnsFilterCheck = dnsFilterCheck;
         this.overrides = Collections.unmodifiableMap(new LinkedHashMap<>(overrides));
         this.overridesJson = serializeOverrides(overrides);
     }
@@ -136,9 +147,23 @@ public final class ModConfig {
             enabled = parseBoolean("enabled", values.get("enabled"));
         }
 
+        MissingBinaryAction missingBinary = MissingBinaryAction.ASK;
+        if (values.containsKey("missingBinary")) {
+            missingBinary = parseMissingBinary(values.get("missingBinary"));
+        }
+
         int listenPort = DEFAULT_LISTEN_PORT;
         if (values.containsKey("headless.listenPort")) {
             listenPort = parseListenPort(values.get("headless.listenPort"));
+        }
+
+        boolean dnsFilterCheck = true;
+        if (values.containsKey("headless.dnsFilterCheck")) {
+            String raw = values.get("headless.dnsFilterCheck");
+            String value = raw == null ? "" : raw.trim();
+            if (!value.isEmpty()) {
+                dnsFilterCheck = parseBoolean("headless.dnsFilterCheck", value);
+            }
         }
 
         Map<String, Object> overrides = new LinkedHashMap<>();
@@ -158,7 +183,7 @@ public final class ModConfig {
                 overrides.put(key, parseLong(property, value));
             }
         }
-        return new ModConfig(enabled, listenPort, overrides);
+        return new ModConfig(enabled, missingBinary, listenPort, dnsFilterCheck, overrides);
     }
 
     private static String decodeUtf8(byte[] bytes) throws ModConfigException {
@@ -181,6 +206,16 @@ public final class ModConfig {
             return false;
         }
         throw new ModConfigException(key + " must be true or false");
+    }
+
+    private static MissingBinaryAction parseMissingBinary(String raw) throws ModConfigException {
+        String value = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+        return switch (value) {
+            case "ask" -> MissingBinaryAction.ASK;
+            case "allow" -> MissingBinaryAction.ALLOW;
+            case "deny" -> MissingBinaryAction.DENY;
+            default -> throw new ModConfigException("missingBinary must be ask, allow, or deny");
+        };
     }
 
     private static int parseListenPort(String raw) throws ModConfigException {
@@ -238,8 +273,16 @@ public final class ModConfig {
         return enabled;
     }
 
+    public MissingBinaryAction missingBinary() {
+        return missingBinary;
+    }
+
     public int listenPort() {
         return listenPort;
+    }
+
+    public boolean dnsFilterCheck() {
+        return dnsFilterCheck;
     }
 
     public Map<String, Object> overrides() {
@@ -258,6 +301,9 @@ public final class ModConfig {
         args.add(Integer.toString(listenPort));
         args.add("--overrides");
         args.add(overridesJson);
+        if (!dnsFilterCheck) {
+            args.add("--dns-filter-check=false");
+        }
         args.add("--watch-stdin");
         return List.copyOf(args);
     }

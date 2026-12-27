@@ -47,6 +47,13 @@ export class Settings {
              */
             this["dnsWarningDismissed"] = false;
         }
+        if (!("dnsFilterCheck" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["dnsFilterCheck"] = false;
+        }
         if (!("lastHost" in $$source)) {
             /**
              * @member

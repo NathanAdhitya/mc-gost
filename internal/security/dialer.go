@@ -152,58 +152,71 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 	}
 
 	seen := make(map[netip.Addr]struct{}, len(addrs))
-	filtered := make([]netip.Addr, 0, len(addrs))
+	resolved := make([]netip.Addr, 0, len(addrs))
 	for _, ip := range addrs {
 		ip = ip.Unmap()
+		if _, ok := seen[ip]; ok {
+			continue
+		}
+		seen[ip] = struct{}{}
+		resolved = append(resolved, ip)
+	}
+
+	dev := d.Policy.DeveloperMode()
+	var allowed []netip.Addr
+	if dev {
+		for _, ip := range resolved {
+			if !IsPublicIP(ip) {
+				d.Policy.Warnf("allowing non-public address %s for %s %q", ip, d.label(), host)
+			}
+			allowed = append(allowed, ip)
+		}
+	} else {
+		var rejected []netip.Addr
+		for _, ip := range resolved {
+			if !IsPublicIP(ip) {
+				rejected = append(rejected, ip)
+			}
+		}
+		if len(rejected) > 0 {
+			loopbackOnly := true
+			for _, ip := range rejected {
+				if !ip.IsLoopback() {
+					loopbackOnly = false
+					break
+				}
+			}
+			if loopbackOnly && d.label() == "tunnel endpoint" && len(rejected) == len(resolved) {
+				return nil, fmt.Errorf("%s %q resolves to loopback (%s): the tunnel endpoint points at this app; give it an explicit public record outside any wildcard A record",
+					d.label(), host, joinAddrs(rejected))
+			}
+			if len(rejected) == len(resolved) {
+				return nil, fmt.Errorf("%s %q resolves only to private or reserved addresses (%s); a wildcard A record for the game host may be catching this name — give it an explicit public record",
+					d.label(), host, joinAddrs(rejected))
+			}
+			return nil, fmt.Errorf("%s %q resolves to a mix of public and non-public addresses (%s); every answer must be public — remove the non-public record and keep this name outside any wildcard A record",
+				d.label(), host, joinAddrs(rejected))
+		}
+		allowed = resolved
+	}
+
+	candidates := make([]netip.Addr, 0, len(allowed))
+	for _, ip := range allowed {
 		if family == 4 && !ip.Is4() {
 			continue
 		}
 		if family == 6 && !ip.Is6() {
 			continue
 		}
-		if _, ok := seen[ip]; ok {
-			continue
-		}
-		seen[ip] = struct{}{}
-		filtered = append(filtered, ip)
+		candidates = append(candidates, ip)
 	}
-	if len(filtered) == 0 {
+	if len(candidates) == 0 {
 		if family != 0 {
 			return nil, fmt.Errorf("%s %q resolved to no IPv%d addresses", d.label(), host, family)
 		}
 		return nil, fmt.Errorf("%s %q resolved to no addresses", d.label(), host)
 	}
-
-	dev := d.Policy.DeveloperMode()
-	var allowed []netip.Addr
-	var rejected []netip.Addr
-	for _, ip := range filtered {
-		if IsPublicIP(ip) {
-			allowed = append(allowed, ip)
-			continue
-		}
-		if dev {
-			d.Policy.Warnf("allowing non-public address %s for %s %q", ip, d.label(), host)
-			allowed = append(allowed, ip)
-			continue
-		}
-		rejected = append(rejected, ip)
-	}
-	if len(allowed) == 0 {
-		loopbackOnly := true
-		for _, ip := range rejected {
-			if !ip.IsLoopback() {
-				loopbackOnly = false
-				break
-			}
-		}
-		if loopbackOnly && d.label() == "tunnel endpoint" {
-			return nil, fmt.Errorf("%s %q resolves to loopback (%s): the tunnel endpoint points at this app; give it an explicit public record outside any wildcard A record",
-				d.label(), host, joinAddrs(rejected))
-		}
-		return nil, fmt.Errorf("%s %q resolves only to private or reserved addresses (%s); a wildcard A record for the game host may be catching this name — give it an explicit public record",
-			d.label(), host, joinAddrs(rejected))
-	}
+	allowed = candidates
 
 	if dialNetwork == "udp" || dialNetwork == "udp4" || dialNetwork == "udp6" {
 		var lastErr error

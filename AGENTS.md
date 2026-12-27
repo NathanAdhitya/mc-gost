@@ -54,7 +54,9 @@ security code.
      handshake hostname.
    - Every hop's resolved addresses must be public; private, loopback,
      link-local, CGNAT, multicast, documentation, benchmarking, and reserved
-     ranges are rejected at dial time.
+     ranges are rejected at dial time. Resolve at dial time and reject the whole
+     lookup/host before dialing if any answer is non-public (mixed
+     public/non-public answers fail; never partially dial the public subset).
    - Maximum 3 redirects; a total fetch budget applies.
    - Tests must cover same-domain redirects, cross-domain rejection, HTTP
      downgrade rejection, private-IP rejection, redirect loops, and too many
@@ -73,7 +75,7 @@ security code.
 
 7. **Bound everything.**
    - Frame sizes, host lengths, TXT size, config size, URL length, redirects,
-     DNS/HTTP/dial timeouts, active connections, per-domain connections, status
+     DNS/HTTP/dial timeouts, active connections, per-hostname connections, status
      pings, caches, log lines, KCP sessions, override arguments, config files,
      downloads, and child shutdown waits all have hard limits.
    - See the limits table in `DESIGN.md`.
@@ -81,15 +83,17 @@ security code.
 8. **Variant ownership and mod launcher:**
    - **Headless** has no Wails, embedded frontend, HTTP server, browser UI,
      token, or settings file. It logs to stderr and is configured only by
-     flags: `--listen-port`, `--overrides <json>`, and `--watch-stdin`. It logs
-     a one-line snapshot of proxy connection, tunnel/session, and KCP counters
-     every 60 seconds.
+     flags: `--listen-port`, `--overrides <json>`, `--watch-stdin`, and
+     `--dns-filter-check[=true|false]`. It logs a one-line snapshot of proxy
+     connection, tunnel/session, and KCP counters every 60 seconds.
    - When launched by the mod, `config/mc-gost.properties` is the source of
-     truth for headless overrides and listen port. The mod passes them as
-     flags. Blank override values mean "use the server value".
+     truth for headless overrides, listen port, missing-binary handling, and
+     the startup DNS-filter opt-out. The mod passes port, overrides, and
+     `--dns-filter-check=false` as flags. Blank override values mean "use the
+     server value".
    - **Desktop** is a separate manual download. Its UI and `settings.json` own
-     its overrides and listen port. The mod never downloads, launches, or
-     configures desktop.
+     its overrides, listen port, and DNS-filter opt-out. The mod never
+     downloads, launches, or configures desktop.
    - The mod is a single universal client JAR for Fabric and NeoForge with both
      `fabric.mod.json` and `META-INF/neoforge.mods.toml`. It targets Java 21
      and Minecraft 1.20.5+ (client only), uses no Minecraft classes, bundles no
@@ -98,6 +102,12 @@ security code.
      SLF4J, and never crashes Minecraft. Download, checksum, platform, config,
      port, or child failures disable the launch for that session with a clear
      log message.
+   - `missingBinary=ask` is the default: a valid cached binary still launches,
+     but a missing or unverified binary is never downloaded; the mod logs a
+     multi-line notice with the path, expected SHA-256, pinned download URL, and
+     config instructions 5 times, 60 seconds apart, then skips launch for the
+     session. `allow` downloads automatically; `deny` skips without the
+     detailed notice. There is no Java Swing dialog.
    - The mod downloads only HTTPS GitHub release URLs baked into the JAR at
      build time, verifies the baked SHA-256 for the matching headless
      `<os>.<arch>` binary before installation or execution, and rejects
@@ -150,6 +160,7 @@ bundled runtime dependencies: Fabric Loader, NeoForge/FML, and SLF4J are
 
 ```text
 cmd/mc-gost/              common entry/doctor, desktop and headless entry files
+cmd/proxyprotov2udp-to-tcp/ optional PROXY v2 DGRAM→TCP operator companion (not a release artifact)
 internal/app/             desktop lifecycle, window state, single instance, settings
 internal/proxy/           listener, accept loop, handshake replay, pipe
 internal/mcproto/         bounded Minecraft handshake parser
@@ -235,13 +246,16 @@ fallback. The mod captures stdout/stderr through pipes.
 - Headless `--overrides` JSON is parsed strictly, rejects unknown keys and
   trailing data, and clamps values with `config.ClampOverrides`. `--listen-port`
   must be 1-65535. Server-authoritative config fields cannot be overridden.
+  `--dns-filter-check=false` skips only the startup DNS-filter probes and
+  warning; normal DNS/dial filtering remains enforced.
 - Use `context.Context` for all network and filesystem work.
 - Close every connection, response body, file, and listener on every path.
 - Use table-driven tests. Add fuzz targets for handshake, TXT, URL, and JSON
   parsing.
 - Normalize hostnames in exactly one place:
-  NUL → TCPShield/other suffix → `?` properties → trailing dot → lowercase →
-  IDNA ASCII → validation.
+  NUL → TCPShield/other suffix → `?` properties (extract `_o`) → strip
+  pre-26.4 `id@host` through last `@` → trailing dot → lowercase → IDNA ASCII
+  (`Lookup` profile) → validation.
 - Preserve the raw handshake bytes. Never rewrite the Minecraft handshake.
 - Use `golang.org/x/net/publicsuffix.EffectiveTLDPlusOne` on the full public
   suffix list (including private suffixes), after IDNA normalization and
@@ -268,10 +282,22 @@ fallback. The mod captures stdout/stderr through pipes.
 - The mod launches only the headless variant. It never downloads or launches
   the desktop binary.
 - Auto-create `config/mc-gost.properties` with `enabled=true`,
-  `headless.listenPort=25565`, and blank KCP override keys. Parse with an
+  `missingBinary=ask`, `headless.listenPort=25565`,
+  `headless.dnsFilterCheck=true`, and blank KCP override keys. Parse with an
   explicit size cap and UTF-8. Only explicitly set overrides go into the
-  `--overrides` JSON. Explicit zero/false must be preserved. Invalid syntax,
-  port, or unreadable config logs an error and does not launch.
+  `--overrides` JSON; explicit zero/false must be preserved.
+  `headless.dnsFilterCheck=false` passes `--dns-filter-check=false`. Invalid
+  syntax, `missingBinary` value, port, DNS-check boolean, unknown/duplicate
+  keys, or unreadable config logs an error and does not launch.
+- `missingBinary=ask` verifies the cache only. If the cached binary is missing
+  or invalid, log a multi-line WARN block containing the reason, target path,
+  expected SHA-256, pinned GitHub download URL, config file path, and
+  instructions to set `allow`, install manually, or set `deny`, 5 times (first
+  immediately, then 60 seconds between sends), then skip launch without
+  downloading. A valid cached binary launches in all modes. `allow` uses the
+  verified automatic download flow; `deny` skips launch without the detailed
+  notice. Shutdown interrupts notice delays. Do not add a Swing/AWT or
+  Minecraft-screen dialog.
 - Use the baked manifest for release tag, HTTPS GitHub base URL, and SHA-256 of
   the six headless `<os>.<arch>` binaries. Never accept a URL from config.
   Follow only HTTPS redirects (no HTTP downgrade), bound time/download size,
@@ -369,7 +395,9 @@ are spoofable.
   With wildcard A, the config/tunnel host must be outside the wildcard or have
   an explicit public record.
 - Perform IP checks in the custom dialer, at dial time, not before a normal
-  dial. Resolve → filter every candidate → dial only filtered addresses.
+  dial. Resolve at dial time; if any returned address is non-public, reject the
+  whole lookup/host before dialing anything. Never partially dial a mixed
+  public/non-public answer set or fall back to a rejected address.
 - Apply the same guard to the KCP UDP endpoint.
 - Reject a KCP endpoint that resolves to loopback with a clear diagnostic
   ("tunnel endpoint points at this app").
@@ -380,14 +408,19 @@ are spoofable.
 - Never use 26.4 handshake query properties (`_id`, `_o`, etc.) for
   authorization or as the sole routing key. `_o` may be used only as a
   same-eTLD+1 TXT fallback.
-- On startup, diagnose whether the system DNS resolver/router blocks public
-  names that resolve to `127.0.0.1` (`localtest.me`, `lvh.me`,
-  `127.0.0.1.nip.io`, `127-0-0-1.sslip.io`, or `localhost.direct`). Expected
-  result: `127.0.0.1`. If the lookups are blocked, fail, or return a
-  non-loopback address, desktop shows a **dismissable warning** and headless
-  logs the warning text. Continue normal startup; do not block the listener,
-  config fetch, or tunnel work. Headless does not persist dismissal. This is a
-  DNS-filter diagnostic, not a test of the client's public-IP classifier.
+- On startup, unless opted out, diagnose whether the system DNS resolver/router
+  blocks public names that resolve to `127.0.0.1` (`localtest.me`, `lvh.me`,
+  `127.0.0.1.nip.io`, `127-0-0-1.sslip.io`, and `localhost.direct`). Probe
+  these five exact names concurrently under one shared 2-second deadline.
+  Expected result: every probe returns only `127.0.0.1`. If any lookup is
+  blocked, fails, or returns a non-loopback/AAAA answer, desktop shows a
+  **dismissable warning** and headless logs the warning text. Continue normal
+  startup; do not block the listener, config fetch, or tunnel work. Headless
+  does not persist dismissal. Opt-out skips the probes and warning entirely:
+  desktop `dnsFilterCheck=false` setting, headless
+  `--dns-filter-check=false`, mod `headless.dnsFilterCheck=false`; `doctor`
+  still runs the check explicitly. This is a DNS-filter diagnostic, not a test
+  of the client's public-IP classifier.
 - At discovery time, if the actual config or tunnel host resolves to
   loopback/private space, report an actionable error (desktop UI or headless
   stderr log), including the wildcard-A cause when relevant.
@@ -417,13 +450,17 @@ Required coverage:
 - Handshake protocol versions: 1.7.10 (5), 1.8.9 (47), 1.12.2 (340),
   1.16.5 (754), 1.18.2 (758), 1.19.2 (760), 1.20.1 (763), 1.21.5 (770),
   26.4 (778).
-- 26.4 host properties, 1024-char host, `_id`, `_o`, `id@host`, transfer state.
+- 26.4 host properties, 1024-byte host, `_id`, `_o`, `id@host`, transfer state.
 - Forge markers (`\0FML\0`, `\0FML2\0`, `\0FML3\0`, `\0FORGE`), NeoForge,
-  Fabric, BungeeCord host data, TCPShield suffix/prefix, legacy 1.6 ping.
-- Malformed VarInts, negative/oversized lengths, invalid UTF-8, NUL injection,
-  truncated packets, 1025-char hosts, IP literals, trailing dots, IDN.
+  Fabric, BungeeCord host data, TCPShield suffix/prefix, legacy 1.6 ping
+  (including uncached close without synthetic response).
+- Malformed VarInts, negative/oversized lengths, negative next state, invalid
+  UTF-8, NUL injection, truncated packets, 1025-byte hosts, multibyte hosts
+  over 1024 UTF-8 bytes, IP literals, trailing dots, IDN.
 - TXT parsing without parentheses, multiple records, malformed `gost=`,
-  redirect revalidation, public suffix cases, SSRF/DNS-rebinding cases.
+  redirect revalidation (including non-443/userinfo/fragment/IP literal),
+  public suffix cases, SSRF/DNS-rebinding cases, and mixed public/non-public
+  answers rejected before dialing.
 - Config schema, bounds, merge precedence, user-override clamping, secret
   redaction.
 - Wildcard-A game names and public-loopback diagnostic names: `localtest.me`,
@@ -432,12 +469,19 @@ Required coverage:
 - Startup DNS-filter diagnostic: blocked/failed loopback-name lookups produce
   a dismissable desktop warning and a headless stderr log warning; the client
   still binds, fetches config, and serves traffic. Desktop dismissal changes
-  nothing else; headless has no dismissal state.
+  nothing else; headless has no dismissal state. Opt-out via desktop
+  `dnsFilterCheck=false`, headless `--dns-filter-check=false`, and mod
+  `headless.dnsFilterCheck=false` performs no probe lookups and emits no
+  warning; explicit doctor still runs it.
 - Synthetic first-ping status response: correct packet framing, bounded JSON,
-  pong, close, and no synthetic login/transfer response.
+  pong, close, follow-up deadline, and no synthetic login/transfer/legacy
+  response; test modern status across versions including 26.4.
 - KCP generation/health: simulate a NAT drop while a status/idle stream is
   open; verify the next login creates a fresh session immediately, the tainted
   entry is excluded, and old streams drain/close without blocking new work.
+  When the 8-generation cache is full with active tainted entries, verify the
+  oldest tainted generation is force-closed (active streams dropped/logged) and
+  that all-active-healthy overflow fails cleanly.
 - Desktop no-tray behavior: minimize keeps the proxy running; closing the
   window quits and closes the listener.
 - Headless CLI:
@@ -446,6 +490,8 @@ Required coverage:
   - verify no `settings.json` or log file is read or created;
   - strict `--overrides` JSON parsing (unknown keys, wrong types, trailing
     data, size cap, absent vs explicit zero/false) and clamping;
+  - `--dns-filter-check=false` skips startup probe lookups/warning and invalid
+    boolean values fail before binding;
   - invalid flags/port fail before binding; port conflict exits nonzero with a
     clear stderr error;
   - stdin watcher EOF/read-error shutdown; built-binary integration with a
@@ -458,24 +504,35 @@ Required coverage:
   - embedded manifest has release tag, pinned HTTPS base URL, and exactly the
     six headless `<os>.<arch>` SHA-256 values; the mod never requests desktop
     assets;
-  - OS/arch mapping, unsupported platforms, config defaults/auto-create,
-    invalid config, blank vs explicit zero/false override serialization;
+  - OS/arch mapping, unsupported platforms, config defaults/auto-create
+    (`headless.dnsFilterCheck=true`), `missingBinary` modes and invalid values,
+    invalid config, blank vs explicit zero/false override serialization,
+    `headless.dnsFilterCheck=false` emitting `--dns-filter-check=false`;
+  - cache inspection without download; `ask` logs the path, checksum, pinned
+    URL, and config instructions 5 times (first immediately, then 60 seconds
+    apart) and skips launch; `deny` skips without the notice; `allow`
+    downloads; valid caches launch in every mode; shutdown interrupts notice
+    repeats and cancels downloads without installing;
   - installer cache hit/miss, file lock serialization, temp file + atomic
-    install, size cap, timeouts, HTTPS-only redirects, checksum match/mismatch
+    install, size cap, timeouts, HTTPS-only redirects/host allowlist/port/
+    userinfo/fragment checks, redirect cap, checksum match/mismatch
     (never install or execute a mismatch), POSIX execute bit;
   - `Throwable` containment at entrypoint/bootstrap/worker, with no process
     started after failure;
   - fake-child supervisor tests: output forwarding, stdin kept open, shutdown
     closes stdin before `destroy`, bounded forced fallback.
 - E2E: real DNS packets (miekg/dns), real TLS config server, real GOST
-  `forward+kcp` fixture, mock Minecraft client/server, PROXY v2 assertion.
-- Fuzz parsers; race detector; goroutine/heap leak checks; optional soak test
-  with packet loss and source-port churn.
+  `forward+kcp` fixture, mock Minecraft client/server, PROXY v2 assertion
+  (signature, IPv4/UDP family/proto, source/destination, following handshake).
+- Fuzz parsers (handshake, TXT, URL, config JSON, overrides JSON); race
+  detector; goroutine/heap leak checks; optional soak test with packet loss and
+  source-port churn.
 
 A small manual real-client acceptance pass before release is required; it is
 not a CI dependency. Include Fabric 1.20.5+ and NeoForge 1.20.5+ with the
 universal mod JAR (download, verify, cache hit, offline failure,
-`enabled=false`, overrides, clean Minecraft exit, killed JVM), headless and
+`missingBinary=ask`/`allow`/`deny`, `enabled=false`, overrides, clean Minecraft
+exit, killed JVM), headless and
 desktop on each release OS/arch, and macOS Gatekeeper behavior.
 
 ## CI and release

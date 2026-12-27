@@ -215,6 +215,48 @@ func TestRunPrivateTunnelEndpointFails(t *testing.T) {
 	}
 }
 
+func TestRunMixedTunnelEndpointFails(t *testing.T) {
+	resolver := publicResolver()
+	resolver.addrs["tunnel.example.com"] = []netip.Addr{
+		netip.MustParseAddr("93.184.216.34"),
+		netip.MustParseAddr("10.0.0.5"),
+	}
+	discoverer := &fakeDiscoverer{cfg: testConfig()}
+
+	res, err := Run(context.Background(), "mc.example.com", Options{
+		Resolver:   resolver,
+		Discoverer: discoverer,
+	})
+	if err == nil {
+		t.Fatal("Run succeeded with a mixed public/non-public tunnel endpoint")
+	}
+	check := findCheck(t, res, "tunnel endpoint")
+	if check.OK || !strings.Contains(check.Detail, "mix") || !strings.Contains(check.Detail, "10.0.0.5") {
+		t.Errorf("tunnel endpoint check = %+v", check)
+	}
+}
+
+func TestRunAAAAOnGameHostWarns(t *testing.T) {
+	resolver := publicResolver()
+	resolver.addrs["mc.example.com"] = []netip.Addr{
+		netip.MustParseAddr("127.0.0.1"),
+		netip.MustParseAddr("::1"),
+	}
+	discoverer := &fakeDiscoverer{cfg: testConfig()}
+
+	res, err := Run(context.Background(), "mc.example.com", Options{
+		Resolver:   resolver,
+		Discoverer: discoverer,
+	})
+	if err != nil {
+		t.Fatalf("AAAA warning should not fail the doctor: %v", err)
+	}
+	check := findCheck(t, res, "game host A/AAAA")
+	if check.OK || !check.Warning || !strings.Contains(check.Detail, "AAAA") {
+		t.Errorf("game host check = %+v, want AAAA warning", check)
+	}
+}
+
 func TestRunNonLoopbackGameHostWarns(t *testing.T) {
 	resolver := publicResolver()
 	resolver.addrs["mc.example.com"] = []netip.Addr{netip.MustParseAddr("93.184.216.34")}

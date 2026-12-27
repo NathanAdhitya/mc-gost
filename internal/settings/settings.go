@@ -25,12 +25,13 @@ type Settings struct {
 	Overrides           config.Overrides `json:"overrides"`
 	StartMinimized      bool             `json:"startMinimized"`
 	DNSWarningDismissed bool             `json:"dnsWarningDismissed"`
+	DNSFilterCheck      bool             `json:"dnsFilterCheck"`
 	LastHost            string           `json:"lastHost"`
 }
 
 // Default returns the built-in settings.
 func Default() Settings {
-	return Settings{ListenPort: DefaultListenPort}
+	return Settings{ListenPort: DefaultListenPort, DNSFilterCheck: true}
 }
 
 // Path returns the default settings path for the current user.

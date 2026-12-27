@@ -261,7 +261,9 @@ class LaunchControllerTest {
         assertTrue(log.awaitInfo("disabled by config", 3000));
         assertEquals(1, deps.configCalls);
         assertEquals(0, deps.manifestCalls);
+        assertEquals(0, deps.inspectCalls);
         assertEquals(0, deps.installCalls);
+        assertEquals(0, deps.noticeCalls);
         assertEquals(0, deps.startCalls);
         assertEquals(1, deps.hookCalls);
     }
@@ -292,7 +294,9 @@ class LaunchControllerTest {
                 case MANIFEST -> new AssertionError("manifest failed");
                 case PLATFORM -> new IllegalStateException("platform failed");
                 case CACHE -> new IOException("cache failed");
+                case INSPECT -> new IllegalStateException("inspect failed");
                 case INSTALL -> new IOException("checksum mismatch");
+                case NOTICE -> new AssertionError("notice failed");
                 case START -> new AssertionError("process start failed");
             };
             switch (stage) {
@@ -300,7 +304,17 @@ class LaunchControllerTest {
                 case MANIFEST -> deps.manifestFailure = failure;
                 case PLATFORM -> deps.platformFailure = failure;
                 case CACHE -> deps.cacheFailure = failure;
+                case INSPECT -> {
+                    deps.config = ModConfig.parse("missingBinary=ask\n");
+                    deps.inspectFailure = failure;
+                }
                 case INSTALL -> deps.installFailure = failure;
+                case NOTICE -> {
+                    deps.config = ModConfig.parse("missingBinary=ask\n");
+                    deps.inspection = new BinaryInstaller.CacheInspection(
+                            deps.binary, BinaryInstaller.CacheState.MISSING);
+                    deps.noticeFailure = failure;
+                }
                 case START -> deps.startFailure = failure;
             }
             LaunchController controller = controller(tempDir, deps, log, fastTimings());
@@ -323,8 +337,112 @@ class LaunchControllerTest {
         MANIFEST,
         PLATFORM,
         CACHE,
+        INSPECT,
         INSTALL,
+        NOTICE,
         START
+    }
+
+    @Test
+    void askAndDenyModesLaunchVerifiedCachedBinaryWithoutDownloadingOrNotice() throws Exception {
+        for (String mode : new String[] {"ask", "deny"}) {
+            TestLog log = new TestLog();
+            FakeLaunchDependencies deps = new FakeLaunchDependencies();
+            deps.config = ModConfig.parse("missingBinary=" + mode + "\n");
+            FakeProcess process = FakeProcess.withOutput("", true);
+            deps.process = process;
+            LaunchController controller = controller(tempDir, deps, log, fastTimings());
+
+            controller.start();
+
+            assertTrue(log.awaitInfo("mc-gost: headless process started", 3000), mode);
+            assertEquals(1, deps.inspectCalls, mode);
+            assertEquals(0, deps.installCalls, mode);
+            assertEquals(0, deps.noticeCalls, mode);
+            assertEquals(1, deps.startCalls, mode);
+            assertTrue(
+                    log.infos.stream().anyMatch(message ->
+                            message.contains("using cached headless binary at " + deps.binary)
+                                    && message.contains("SHA-256 verified")),
+                    mode);
+
+            controller.shutdown();
+            assertTrue(log.awaitInfo("mc-gost: headless process stopped", 3000), mode);
+        }
+    }
+
+    @Test
+    void askModeMissingOrInvalidBinaryLogsNoticeWithoutDownloadingOrLaunching() throws Exception {
+        for (BinaryInstaller.CacheState state :
+                new BinaryInstaller.CacheState[] {BinaryInstaller.CacheState.MISSING, BinaryInstaller.CacheState.INVALID}) {
+            TestLog log = new TestLog();
+            FakeLaunchDependencies deps = new FakeLaunchDependencies();
+            deps.config = ModConfig.parse("missingBinary=ask\n");
+            deps.inspection = new BinaryInstaller.CacheInspection(deps.binary, state);
+            LaunchController controller = controller(tempDir, deps, log, fastTimings());
+
+            controller.start();
+
+            assertTrue(TestLog.await(() -> deps.noticeCalls == 1, 3000), "state " + state);
+            assertEquals(1, deps.inspectCalls, "state " + state);
+            assertEquals(0, deps.installCalls, "state " + state);
+            assertEquals(0, deps.startCalls, "state " + state);
+            assertNotNull(deps.capturedNotice, "state " + state);
+            String text = deps.capturedNotice.text();
+            assertTrue(text.contains("Path: " + deps.binary), "state " + state);
+            assertTrue(text.contains("Expected SHA-256: " + deps.manifest.checksum(deps.platform)), "state " + state);
+            assertTrue(
+                    text.contains("Download: " + deps.manifest.downloadUrl(deps.platform)),
+                    "state " + state);
+            assertTrue(
+                    text.contains(tempDir.resolve(ModConfig.FILE_NAME).toString()),
+                    "state " + state);
+            assertTrue(
+                    text.contains(state == BinaryInstaller.CacheState.MISSING
+                            ? "not found in cache"
+                            : "failed SHA-256 verification"),
+                    "state " + state);
+            controller.shutdown();
+        }
+    }
+
+    @Test
+    void denyModeSkipsMissingBinaryWithoutNoticeOrDownload() throws Exception {
+        TestLog log = new TestLog();
+        FakeLaunchDependencies deps = new FakeLaunchDependencies();
+        deps.config = ModConfig.parse("missingBinary=deny\n");
+        deps.inspection = new BinaryInstaller.CacheInspection(deps.binary, BinaryInstaller.CacheState.MISSING);
+        LaunchController controller = controller(tempDir, deps, log, fastTimings());
+
+        controller.start();
+
+        assertTrue(log.awaitInfo("missingBinary=deny; skipping launch", 3000));
+        assertEquals(1, deps.inspectCalls);
+        assertEquals(0, deps.installCalls);
+        assertEquals(0, deps.noticeCalls);
+        assertEquals(0, deps.startCalls);
+        controller.shutdown();
+    }
+
+    @Test
+    void shutdownDuringMissingBinaryNoticeInterruptsWorkerAndPreventsChildStart() throws Exception {
+        TestLog log = new TestLog();
+        FakeLaunchDependencies deps = new FakeLaunchDependencies();
+        deps.config = ModConfig.parse("missingBinary=ask\n");
+        deps.inspection = new BinaryInstaller.CacheInspection(deps.binary, BinaryInstaller.CacheState.MISSING);
+        deps.noticeEntered = new CountDownLatch(1);
+        deps.noticeRelease = new CountDownLatch(1);
+        LaunchController controller = controller(tempDir, deps, log, fastTimings());
+
+        controller.start();
+        assertTrue(deps.noticeEntered.await(3, TimeUnit.SECONDS));
+        assertNotNull(deps.capturedHook);
+        deps.capturedHook.run();
+
+        assertTrue(deps.noticeInterrupted.await(3, TimeUnit.SECONDS), "notice worker should be interrupted");
+        assertTrue(log.awaitInfo("shutdown requested before launch", 3000));
+        assertEquals(0, deps.startCalls);
+        deps.noticeRelease.countDown();
     }
 
     @Test

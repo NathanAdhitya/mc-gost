@@ -187,6 +187,7 @@ function collectOverrides() {
 function fillSettings(s) {
   $("port").value = s.listenPort;
   $("start-minimized").checked = !!s.startMinimized;
+  $("dns-filter-check").checked = !!s.dnsFilterCheck;
   const o = s.overrides || {};
   for (const field of OVERRIDE_FIELDS) {
     const el = $(overrideControlId(field));
@@ -245,6 +246,7 @@ async function saveSettings() {
       ...current,
       listenPort,
       startMinimized: $("start-minimized").checked,
+      dnsFilterCheck: $("dns-filter-check").checked,
       overrides,
     };
     await Service.SaveSettings(next);

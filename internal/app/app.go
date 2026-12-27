@@ -146,14 +146,15 @@ func (a *App) Start() error {
 		a.startErr = err
 		a.mu.Unlock()
 	}
-	if a.opts.SkipDNSDiagnostic {
-		close(a.dnsDone)
-	} else {
-		go a.checkDNS()
-	}
 	a.mu.Lock()
+	checkDNS := !a.opts.SkipDNSDiagnostic && a.settings.DNSFilterCheck
 	last := a.settings.LastHost
 	a.mu.Unlock()
+	if checkDNS {
+		go a.checkDNS()
+	} else {
+		close(a.dnsDone)
+	}
 	if last != "" {
 		go a.prefetch(last)
 	}
@@ -165,7 +166,7 @@ func (a *App) checkDNS() {
 	res := security.CheckDNSFilter(context.Background(), a.opts.DNSLookup)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if res.OK {
+	if res.OK || !a.settings.DNSFilterCheck {
 		return
 	}
 	a.dnsWarning = security.DNSFilterBanner
@@ -307,6 +308,9 @@ func (a *App) SaveSettings(in settings.Settings) error {
 		a.mu.Unlock()
 	}
 	a.mu.Lock()
+	if old.DNSFilterCheck && !in.DNSFilterCheck {
+		a.dnsWarning = ""
+	}
 	a.settings = in
 	a.mu.Unlock()
 	if !in.Overrides.Equal(old.Overrides) {

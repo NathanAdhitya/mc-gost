@@ -42,6 +42,7 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 		},
 		StartMinimized:      true,
 		DNSWarningDismissed: true,
+		DNSFilterCheck:      false,
 		LastHost:            "mc.example.com",
 	}
 	if err := want.Save(path); err != nil {
@@ -85,8 +86,25 @@ func TestLoadDefaultsForOmittedFields(t *testing.T) {
 	if got.ListenPort != DefaultListenPort {
 		t.Errorf("ListenPort = %d, want %d", got.ListenPort, DefaultListenPort)
 	}
+	if !got.DNSFilterCheck {
+		t.Error("DNSFilterCheck = false for omitted field, want default true")
+	}
 	if got.LastHost != "mc.example.com" {
 		t.Errorf("LastHost = %q", got.LastHost)
+	}
+}
+
+func TestLoadExplicitDNSFilterCheckFalse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"dnsFilterCheck":false}`), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.DNSFilterCheck {
+		t.Error("DNSFilterCheck = true for explicit false")
 	}
 }
 
@@ -101,6 +119,7 @@ func TestLoadRejectsInvalidFiles(t *testing.T) {
 		{"port zero", `{"listenPort":0}`},
 		{"port negative", `{"listenPort":-1}`},
 		{"port too large", `{"listenPort":65536}`},
+		{"dns filter wrong type", `{"dnsFilterCheck":"yes"}`},
 		{"trailing data", `{"listenPort":25565}{"listenPort":25566}`},
 		{"oversized", `{` + strings.Repeat(" ", maxFileSize) + `}`},
 	}

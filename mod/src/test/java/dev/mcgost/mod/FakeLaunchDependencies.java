@@ -11,13 +11,17 @@ final class FakeLaunchDependencies implements LaunchController.Dependencies {
     TargetPlatform platform;
     Path cacheDir = Path.of("/tmp/mc-gost-cache-test");
     Path binary = Path.of("/tmp/mc-gost-binary-test");
+    BinaryInstaller.CacheInspection inspection =
+            new BinaryInstaller.CacheInspection(binary, BinaryInstaller.CacheState.VALID);
     Process process;
 
     Throwable configFailure;
     Throwable manifestFailure;
     Throwable platformFailure;
     Throwable cacheFailure;
+    Throwable inspectFailure;
     Throwable installFailure;
+    Throwable noticeFailure;
     Throwable startFailure;
     Throwable hookFailure;
 
@@ -25,22 +29,31 @@ final class FakeLaunchDependencies implements LaunchController.Dependencies {
     int manifestCalls;
     int platformCalls;
     int cacheCalls;
+    int inspectCalls;
     int installCalls;
+    int noticeCalls;
     int startCalls;
     int hookCalls;
 
     Runnable capturedHook;
     Path loadedConfigDir;
     Path installedCacheDir;
+    MissingBinaryNotice capturedNotice;
     ModConfig startedConfig;
     Path startedBinary;
 
+    CountDownLatch inspectEntered = new CountDownLatch(0);
+    CountDownLatch inspectRelease = new CountDownLatch(0);
+    CountDownLatch inspectInterrupted = new CountDownLatch(1);
     CountDownLatch installEntered = new CountDownLatch(0);
     CountDownLatch installRelease = new CountDownLatch(0);
     CountDownLatch installInterrupted = new CountDownLatch(1);
+    CountDownLatch noticeEntered = new CountDownLatch(0);
+    CountDownLatch noticeRelease = new CountDownLatch(0);
+    CountDownLatch noticeInterrupted = new CountDownLatch(1);
 
     FakeLaunchDependencies() throws IOException {
-        config = ModConfig.parse("");
+        config = ModConfig.parse("missingBinary=allow\n");
         manifest = BuildManifest.loadDefault();
         platform = new TargetPlatform("linux", "amd64");
     }
@@ -88,6 +101,23 @@ final class FakeLaunchDependencies implements LaunchController.Dependencies {
     }
 
     @Override
+    public BinaryInstaller.CacheInspection inspectBinary(
+            BuildManifest manifest, TargetPlatform platform, Path cacheDir) throws Exception {
+        inspectCalls++;
+        installedCacheDir = cacheDir;
+        inspectEntered.countDown();
+        try {
+            inspectRelease.await();
+        } catch (InterruptedException e) {
+            inspectInterrupted.countDown();
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted while waiting in fake inspector", e);
+        }
+        throwIfSet(inspectFailure);
+        return inspection;
+    }
+
+    @Override
     public Path installBinary(BuildManifest manifest, TargetPlatform platform, Path cacheDir)
             throws Exception {
         installCalls++;
@@ -102,6 +132,21 @@ final class FakeLaunchDependencies implements LaunchController.Dependencies {
         }
         throwIfSet(installFailure);
         return binary;
+    }
+
+    @Override
+    public void logMissingBinaryNotice(MissingBinaryNotice notice) throws Exception {
+        noticeCalls++;
+        capturedNotice = notice;
+        noticeEntered.countDown();
+        try {
+            noticeRelease.await();
+        } catch (InterruptedException e) {
+            noticeInterrupted.countDown();
+            Thread.currentThread().interrupt();
+            throw e;
+        }
+        throwIfSet(noticeFailure);
     }
 
     @Override

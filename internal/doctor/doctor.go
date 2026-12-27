@@ -97,18 +97,28 @@ func Run(ctx context.Context, domain string, opts Options) (Result, error) {
 	if err != nil {
 		add("game host A/AAAA", false, err.Error())
 	} else {
-		loopback := false
+		v4Loopback := false
+		hasAAAA := false
 		parts := make([]string, 0, len(addrs))
 		for _, ip := range addrs {
+			ip = ip.Unmap()
 			parts = append(parts, ip.String())
-			if ip.IsLoopback() || ip.Unmap().IsLoopback() {
-				loopback = true
+			if ip.Is6() {
+				hasAAAA = true
+				continue
+			}
+			if ip.IsLoopback() {
+				v4Loopback = true
 			}
 		}
-		if loopback {
-			add("game host A/AAAA", true, strings.Join(parts, ", ")+" (loopback, as expected)")
-		} else {
-			addWarning("game host A/AAAA", strings.Join(parts, ", ")+" (warning: not loopback; wildcard A is expected to point at 127.0.0.1)")
+		detail := strings.Join(parts, ", ")
+		switch {
+		case v4Loopback && !hasAAAA:
+			add("game host A/AAAA", true, detail+" (loopback, as expected)")
+		case v4Loopback:
+			addWarning("game host A/AAAA", detail+" (warning: AAAA present; v1 game hosts are A-only with A = 127.0.0.1)")
+		default:
+			addWarning("game host A/AAAA", detail+" (warning: not loopback; wildcard A is expected to point at 127.0.0.1)")
 		}
 	}
 
@@ -160,9 +170,14 @@ func Run(ctx context.Context, domain string, opts Options) (Result, error) {
 				rejected = append(rejected, ip.String())
 			}
 		}
-		if len(public) > 0 {
+		switch {
+		case len(rejected) == 0 && len(public) > 0:
 			add("tunnel endpoint", true, strings.Join(public, ", "))
-		} else {
+		case len(public) > 0:
+			add("tunnel endpoint", false, "resolves to a mix of public and non-public addresses: "+strings.Join(rejected, ", ")+"; every answer must be public")
+		case len(endpointAddrs) == 0:
+			add("tunnel endpoint", false, "resolved to no addresses")
+		default:
 			add("tunnel endpoint", false, "resolves only to private/reserved addresses: "+strings.Join(rejected, ", "))
 		}
 	}
