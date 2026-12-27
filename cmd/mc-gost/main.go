@@ -1,3 +1,5 @@
+//go:build !headless
+
 // Command mc-gost is the Wails desktop app and the `doctor` diagnostic.
 package main
 
@@ -10,8 +12,6 @@ import (
 	"mc-gost/internal/app"
 	"mc-gost/internal/ui"
 )
-
-var version = "dev"
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "doctor" {

@@ -7,3 +7,5 @@ frontend/node_modules/
 /mc-gost
 .DS_Store
 wailsbuild/
+mod/build/
+mod/.gradle/

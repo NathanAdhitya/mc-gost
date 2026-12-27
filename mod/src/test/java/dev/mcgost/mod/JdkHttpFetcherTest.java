@@ -1,0 +1,178 @@
+package dev.mcgost.mod;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.util.concurrent.Executors;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class JdkHttpFetcherTest {
+    @TempDir
+    Path tempDir;
+
+    private HttpServer server;
+    private URI base;
+
+    @BeforeEach
+    void startServer() throws Exception {
+        server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.setExecutor(Executors.newCachedThreadPool(runnable -> {
+            Thread thread = new Thread(runnable, "test-http");
+            thread.setDaemon(true);
+            return thread;
+        }));
+        server.createContext("/ok", exchange -> respond(exchange, 200, "hello world".getBytes(StandardCharsets.UTF_8), -1));
+        server.createContext("/chunked", exchange -> respond(exchange, 200, "chunked body".getBytes(StandardCharsets.UTF_8), 0));
+        server.createContext("/redirect", exchange -> {
+            exchange.getResponseHeaders().add("Location", "/ok");
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        server.createContext("/missing", exchange -> {
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        server.createContext("/too-large", exchange -> respond(exchange, 200, new byte[2048], -1));
+        server.createContext("/chunked-too-large", exchange -> {
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(new byte[4096]);
+            } catch (IOException ignored) {
+                // The client may cancel once the cap is exceeded.
+            }
+            exchange.close();
+        });
+        server.createContext("/slow", exchange -> {
+            try {
+                Thread.sleep(600);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                respond(exchange, 200, "late".getBytes(StandardCharsets.UTF_8), -1);
+            } catch (IOException ignored) {
+                // Client already timed out.
+            }
+        });
+        server.start();
+        base = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+    }
+
+    @AfterEach
+    void stopServer() {
+        if (server != null) {
+            server.stop(0);
+        }
+    }
+
+    private static void respond(HttpExchange exchange, int status, byte[] body, int length) throws IOException {
+        exchange.sendResponseHeaders(status, length == -1 ? body.length : length);
+        try (OutputStream out = exchange.getResponseBody()) {
+            out.write(body);
+        }
+        exchange.close();
+    }
+
+    @Test
+    void streamsBodyToDestinationAndHashesIt() throws Exception {
+        Path destination = tempDir.resolve("body.bin");
+        JdkHttpFetcher fetcher = new JdkHttpFetcher();
+        FetchResponse response = fetcher.fetch(
+                base.resolve("/ok"), destination, 1024, Duration.ofSeconds(5));
+
+        assertEquals(200, response.statusCode());
+        assertEquals(11, response.size());
+        assertEquals(sha256("hello world".getBytes(StandardCharsets.UTF_8)), response.sha256());
+        assertEquals("hello world", Files.readString(destination, StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void streamsChunkedBodyWithoutContentLength() throws Exception {
+        Path destination = tempDir.resolve("chunked.bin");
+        FetchResponse response = new JdkHttpFetcher().fetch(
+                base.resolve("/chunked"), destination, 1024, Duration.ofSeconds(5));
+        assertEquals(200, response.statusCode());
+        assertEquals(12, response.size());
+        assertEquals("chunked body", Files.readString(destination, StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void returnsRedirectMetadataWithoutFollowing() throws Exception {
+        Path destination = tempDir.resolve("redirect.bin");
+        FetchResponse response = new JdkHttpFetcher().fetch(
+                base.resolve("/redirect"), destination, 1024, Duration.ofSeconds(5));
+        assertEquals(302, response.statusCode());
+        assertEquals("/ok", response.location());
+        assertFalse(Files.exists(destination));
+    }
+
+    @Test
+    void returnsNonSuccessStatus() throws Exception {
+        FetchResponse response = new JdkHttpFetcher().fetch(
+                base.resolve("/missing"), tempDir.resolve("missing.bin"), 1024, Duration.ofSeconds(5));
+        assertEquals(404, response.statusCode());
+    }
+
+    @Test
+    void rejectsOversizedContentLengthAndChunkedBody() {
+        Path declared = tempDir.resolve("declared.bin");
+        IOException declaredError = assertThrows(
+                IOException.class,
+                () -> new JdkHttpFetcher().fetch(base.resolve("/too-large"), declared, 512, Duration.ofSeconds(5)));
+        assertTrue(declaredError.getMessage().contains("exceeds"));
+        assertFalse(Files.exists(declared));
+
+        Path chunked = tempDir.resolve("chunked-large.bin");
+        IOException chunkedError = assertThrows(
+                IOException.class,
+                () -> new JdkHttpFetcher().fetch(
+                        base.resolve("/chunked-too-large"), chunked, 512, Duration.ofSeconds(5)));
+        assertTrue(chunkedError.getMessage().contains("exceeds"));
+    }
+
+    @Test
+    void timesOutSlowResponse() {
+        long started = System.nanoTime();
+        IOException error = assertThrows(
+                IOException.class,
+                () -> new JdkHttpFetcher().fetch(
+                        base.resolve("/slow"), tempDir.resolve("slow.bin"), 1024, Duration.ofMillis(100)));
+        long elapsedMillis = (System.nanoTime() - started) / 1_000_000L;
+        assertTrue(error.getMessage().contains("timed out"));
+        assertTrue(elapsedMillis < 2000, "timeout took too long: " + elapsedMillis + "ms");
+    }
+
+    @Test
+    void rejectsInvalidRequestTimeout() {
+        assertThrows(
+                IOException.class,
+                () -> new JdkHttpFetcher().fetch(
+                        base.resolve("/ok"), tempDir.resolve("x"), 10, Duration.ZERO));
+    }
+
+    private static String sha256(byte[] data) throws Exception {
+        byte[] hash = MessageDigest.getInstance("SHA-256").digest(data);
+        StringBuilder out = new StringBuilder(hash.length * 2);
+        for (byte b : hash) {
+            out.append(String.format("%02x", b & 0xFF));
+        }
+        return out.toString();
+    }
+}

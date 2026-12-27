@@ -24,25 +24,36 @@ jobs:
   test-build:
     name: Test and package
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.x'
           cache: true
 
       - name: Set up Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: '26'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            mod/build.gradle
+            mod/settings.gradle
+            mod/gradle/wrapper/gradle-wrapper.properties
 
       - name: Frontend dependencies
         run: npm ci --prefix frontend
@@ -54,28 +65,51 @@ jobs:
         run: npm --prefix frontend run build
 
       - name: Unit and E2E tests
-        run: go test ./internal/... ./e2e/... ./cmd/proxyprotov2udp-to-tcp
+        run: |
+          set -euo pipefail
+          go test ./internal/... ./e2e/... ./cmd/proxyprotov2udp-to-tcp
+          go test -tags headless ./cmd/mc-gost
+
+      - name: Mod unit tests
+        run: |
+          set -euo pipefail
+          cd mod
+          ./gradlew --no-daemon test
 
       - name: Race tests
-        run: go test -race ./internal/... ./cmd/proxyprotov2udp-to-tcp
+        run: |
+          set -euo pipefail
+          go test -race ./internal/... ./cmd/proxyprotov2udp-to-tcp
+          go test -race -tags headless ./cmd/mc-gost
 
       - name: Vet
         env:
           CGO_ENABLED: '0'
-        run: go vet -tags purego,production ./...
+        run: |
+          set -euo pipefail
+          go vet -tags purego,production ./...
+          go vet -tags headless ./cmd/mc-gost
 
       - name: Staticcheck
-        run: CGO_ENABLED=0 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -tags purego,production ./...
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -tags purego,production ./...
+          CGO_ENABLED=0 go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -tags headless ./cmd/mc-gost
 
       - name: govulncheck
-        run: CGO_ENABLED=0 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags purego,production ./...
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags purego,production ./...
+          CGO_ENABLED=0 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags headless ./cmd/mc-gost
 
       - name: Fuzz smoke
         run: |
+          set -euo pipefail
           go test ./internal/mcproto -run '^$' -fuzz FuzzRead -fuzztime 30s
           go test ./internal/discovery -run '^$' -fuzz FuzzParseTXT -fuzztime 30s
           go test ./internal/discovery -run '^$' -fuzz FuzzValidateConfigURL -fuzztime 30s
           go test ./internal/config -run '^$' -fuzz FuzzParse -fuzztime 30s
+          go test ./internal/config -run '^$' -fuzz FuzzParseOverrides -fuzztime 30s
 
       - name: Resolve build version
         id: version
@@ -98,25 +132,154 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
-            GOOS=${target%/*}
-            GOARCH=${target#*/}
-            out="dist/mc-gost-${GOOS}-${GOARCH}"
-            ldflags="-s -w -X main.version=${VERSION}"
-            if [ "$GOOS" = "windows" ]; then
-              out="$out.exe"
-              ldflags="$ldflags -H windowsgui"
+          for variant in desktop headless; do
+            if [ "$variant" = desktop ]; then
+              tags="purego,production"
+            else
+              tags="headless"
             fi
-            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-              go build -tags purego,production -trimpath -ldflags="$ldflags" \
-              -o "$out" ./cmd/mc-gost
+            for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do
+              GOOS=${target%/*}
+              GOARCH=${target#*/}
+              out="dist/mc-gost-${variant}-${GOOS}-${GOARCH}"
+              ldflags="-s -w -X main.version=${VERSION}"
+              if [ "$GOOS" = "windows" ]; then
+                out="${out}.exe"
+                ldflags="${ldflags} -H windowsgui"
+              fi
+              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+                go build -tags "$tags" -trimpath -ldflags="$ldflags" \
+                -o "$out" ./cmd/mc-gost
+            done
           done
 
-      - name: Smoke test Linux binary
+      - name: Verify headless binary boundaries
+        run: |
+          set -euo pipefail
+          deps="$(go list -deps -tags headless ./cmd/mc-gost)"
+          if printf '%s\n' "$deps" | grep -Eq 'wails|mc-gost/internal/(app|ui|settings)|frontend'; then
+            echo "headless dependency list contains a forbidden package" >&2
+            printf '%s\n' "$deps" | grep -E 'wails|mc-gost/internal/(app|ui|settings)|frontend' >&2
+            exit 1
+          fi
+          bin="dist/mc-gost-headless-linux-amd64"
+          if go version -m "$bin" | grep -qi 'wails'; then
+            echo "headless binary links Wails" >&2
+            exit 1
+          fi
+          if ldd "$bin" 2>&1 | grep -Ei 'gtk|webkit|libX11|wayland'; then
+            echo "headless binary has GUI dynamic dependencies" >&2
+            exit 1
+          fi
+          if strings "$bin" | grep -Eq 'wailsapp|mc-gost/internal/(app|ui)|settings\.json'; then
+            echo "headless binary contains desktop/Wails/UI assets" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import os
+          import shutil
+          import signal
+          import socket
+          import subprocess
+          import tempfile
+          import time
+
+          binary = os.path.abspath("dist/mc-gost-headless-linux-amd64")
+          work = tempfile.mkdtemp(prefix="mc-gost-headless-")
+          env = dict(os.environ)
+          env["HOME"] = work
+          env["XDG_CONFIG_HOME"] = work
+          env["XDG_CACHE_HOME"] = work
+
+          def free_port():
+              probe = socket.socket()
+              probe.bind(("127.0.0.1", 0))
+              port = probe.getsockname()[1]
+              probe.close()
+              return port
+
+          def start(port):
+              proc = subprocess.Popen(
+                  [binary, "--listen-port", str(port), "--watch-stdin"],
+                  stdin=subprocess.PIPE,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  env=env,
+              )
+              deadline = time.time() + 5
+              while time.time() < deadline:
+                  if proc.poll() is not None:
+                      raise SystemExit(
+                          "headless exited early: "
+                          + proc.stderr.read().decode(errors="replace")
+                      )
+                  try:
+                      return proc, socket.create_connection(("127.0.0.1", port), 0.2)
+                  except OSError:
+                      time.sleep(0.02)
+              proc.kill()
+              raise SystemExit("headless listener did not come up")
+
+          def verify_shutdown(proc, conn, port, label):
+              rc = proc.wait(timeout=5)
+              stderr = proc.stderr.read().decode(errors="replace")
+              if rc != 0:
+                  raise SystemExit(f"headless {label} exit code {rc}: {stderr}")
+              conn.settimeout(1)
+              try:
+                  if conn.recv(1) != b"":
+                      raise SystemExit(f"active connection stayed open after {label}")
+              except (ConnectionResetError, BrokenPipeError):
+                  pass
+              except socket.timeout:
+                  raise SystemExit(f"active connection stayed open after {label}")
+              conn.close()
+              check = socket.socket()
+              check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              try:
+                  check.bind(("127.0.0.1", port))
+              except OSError as exc:
+                  raise SystemExit(f"headless listener was not released after {label}: {exc}")
+              finally:
+                  check.close()
+
+          try:
+              port = free_port()
+              proc, conn = start(port)
+              try:
+                  proc.stdin.close()
+                  verify_shutdown(proc, conn, port, "stdin EOF")
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+
+              port = free_port()
+              proc, conn = start(port)
+              try:
+                  proc.send_signal(signal.SIGTERM)
+                  verify_shutdown(proc, conn, port, "SIGTERM")
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+
+              leftovers = os.listdir(work)
+              if leftovers:
+                  raise SystemExit(f"headless created files in user dirs: {leftovers}")
+          finally:
+              shutil.rmtree(work, ignore_errors=True)
+          PY
+          output="$(./dist/mc-gost-headless-linux-amd64 doctor 2>&1 || true)"
+          printf '%s\n' "$output" | grep -qx 'usage: mc-gost doctor <game-hostname>' || {
+            echo "headless doctor usage output mismatch:" >&2
+            printf '%s\n' "$output" >&2
+            exit 1
+          }
+
+      - name: Smoke test desktop Linux binary
         run: |
           set -euo pipefail
           set +e
-          output="$(./dist/mc-gost-linux-amd64 doctor 2>&1)"
+          output="$(./dist/mc-gost-desktop-linux-amd64 doctor 2>&1)"
           status=$?
           set -e
           if [ "$status" -ne 2 ]; then
@@ -126,29 +289,41 @@ jobs:
           fi
           printf '%s\n' "$output" | grep -qx 'usage: mc-gost doctor <game-hostname>'
 
-      - name: Package plain binaries
+      - name: Build mod JAR and verify package
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          (
+            cd mod
+            ./gradlew --no-daemon -Pversion="$VERSION" -PheadlessDir="$GITHUB_WORKSPACE/dist" assemble
+          )
+          jar="mod/build/libs/mc-gost-mod-${VERSION}.jar"
+          test -f "$jar"
+          cp "$jar" "dist/mc-gost-mod-${VERSION}.jar"
+          unzip -l "dist/mc-gost-mod-${VERSION}.jar"
+          unzip -p "dist/mc-gost-mod-${VERSION}.jar" mc-gost-manifest.properties
+
+      - name: Create checksums
         run: |
           set -euo pipefail
           cd dist
-          cp ../README.md ../LICENSE .
-          tar -czf mc-gost-linux-amd64.tar.gz mc-gost-linux-amd64 README.md LICENSE
-          tar -czf mc-gost-linux-arm64.tar.gz mc-gost-linux-arm64 README.md LICENSE
-          zip -q mc-gost-windows-amd64.zip mc-gost-windows-amd64.exe README.md LICENSE
-          zip -q mc-gost-windows-arm64.zip mc-gost-windows-arm64.exe README.md LICENSE
-          sha256sum mc-gost-linux-amd64.tar.gz mc-gost-linux-arm64.tar.gz \
-            mc-gost-windows-amd64.zip mc-gost-windows-arm64.zip > checksums.txt
+          set -- mc-gost-*
+          if [ "$#" -ne 13 ]; then
+            echo "expected 13 release files before checksums, found $#" >&2
+            printf '%s\n' "$@" >&2
+            exit 1
+          fi
+          sha256sum mc-gost-* > checksums.txt
           sha256sum -c checksums.txt
           cat checksums.txt
 
       - name: Upload release bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mc-gost-release
           path: |
-            dist/mc-gost-linux-amd64.tar.gz
-            dist/mc-gost-linux-arm64.tar.gz
-            dist/mc-gost-windows-amd64.zip
-            dist/mc-gost-windows-arm64.zip
+            dist/mc-gost-*
             dist/checksums.txt
           if-no-files-found: error
           retention-days: 14

@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "mcgost",
+  "version": "${version}",
+  "name": "mc-gost",
+  "description": "Downloads, verifies, and launches the mc-gost headless proxy.",
+  "authors": [
+    "NathanAdhitya"
+  ],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.mcgost.mod.fabric.McGostFabricEntrypoint"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.15.11",
+    "minecraft": ">=1.20.5",
+    "java": ">=21"
+  }
+}

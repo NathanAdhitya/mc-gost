@@ -178,8 +178,7 @@ func (a *App) checkDNS() {
 	if res.OK {
 		return
 	}
-	a.dnsWarning = "Your DNS resolver or router may block hostnames that resolve to 127.0.0.1. " +
-		"Minecraft may not resolve the bridge subdomain. A hosts-file entry can work around this."
+	a.dnsWarning = security.DNSFilterBanner
 	a.log.Warnf("DNS filter diagnostic: %s", res.Detail)
 }
 

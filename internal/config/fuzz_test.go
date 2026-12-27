@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func FuzzParse(f *testing.F) {
 	for _, seed := range []string{
@@ -25,6 +28,34 @@ func FuzzParse(f *testing.F) {
 		}
 		if len(c.Metadata()) == 0 {
 			t.Fatal("metadata missing")
+		}
+	})
+}
+
+func FuzzParseOverrides(f *testing.F) {
+	for _, seed := range []string{
+		`{}`,
+		`{"mtu":1350}`,
+		`{"mtu":0,"acknodelay":false}`,
+		`{"unknown":1}`,
+		`{"mtu":99999,"sndwnd":-5}`,
+		`{"mtu":null}`,
+		`{"mtu":1350.5}`,
+		`{} trailing`,
+	} {
+		f.Add([]byte(seed))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > MaxOverrides+1 {
+			return
+		}
+		ov, err := ParseOverrides(data)
+		if err != nil {
+			return
+		}
+		// Accepted values must already be clamped into their safe ranges.
+		if !reflect.DeepEqual(ov, ClampOverrides(ov)) {
+			t.Fatalf("override not clamped: %+v", ov)
 		}
 	})
 }

@@ -19,20 +19,79 @@ Under the consideration that client connections should be made as simple as poss
 
 ## Player Guide
 
-### Quick Start
-1. Download the mc-gost binary according to your OS (download either on Modrinth or on GitHub Releases, verify checksums if you're paranoid).
-2. Run the binary/.exe. Keep it open in the background. If you close it, the reverse proxy dies with it.
-3. Find your multiplayer server's guide to connecting through this method.
-4. Connect to the server through Minecraft using the address your server operator provides. Your connection should be tunneled through the proxy (if the server supports it).
+mc-gost is available as a desktop app, a standalone headless CLI, and a
+universal Fabric/NeoForge mod (that launches the headless binary for you).
+
+### Quick Start - mod (Fabric or NeoForge, Minecraft 1.20.5+)
+
+1. Download `mc-gost-mod-<tag>.jar` from a GitHub Release and place it in your
+   Minecraft `mods` folder. The same JAR supports Fabric and NeoForge clients.
+2. Start Minecraft. On first launch the mod creates
+   `config/mc-gost.properties` with `enabled=true`, listen port `25565`, and
+   blank KCP overrides.
+3. The mod downloads the matching headless binary from the pinned GitHub
+   Release, verifies its embedded SHA-256 checksum, installs it in your user
+   cache, and starts it. Logs are forwarded to
+   Minecraft's log.
+4. Edit `config/mc-gost.properties` and restart Minecraft to change the listen
+   port or KCP overrides. Blank override values use the server's values.
+   `enabled=false` disables the mod.
+
+If the binary cannot be downloaded or fails verification, the mod logs the
+reason and does nothing else for that session.
+
+### Quick Start - desktop app (manual)
+
+1. Download the desktop binary for your OS and architecture from a GitHub
+   Release and verify `checksums.txt`.
+2. Run it and keep it open in the background. Minimizing keeps the proxy
+   running; closing the window quits it.
+3. Configure overrides and the listen port in the desktop UI. Desktop settings
+   live in the desktop settings file and are independent of the mod.
+
+### Quick Start - headless CLI (manual)
+
+1. Download `mc-gost-headless-<os>-<arch>` (or `.exe` on Windows) and verify
+   `checksums.txt`.
+2. Run it directly. It binds `127.0.0.1:25565` by default, logs to stderr, and
+   reads no settings file.
+
+```bash
+mc-gost-headless-linux-amd64 \
+  --listen-port 25565 \
+  --overrides '{"mtu":1350,"acknodelay":false}' \
+  --watch-stdin
+```
+
+- `--listen-port <1-65535>` sets the local Minecraft port.
+- `--overrides <json>` accepts only `mtu`, `sndwnd`, `rcvwnd`, `nodelay`,
+  `interval`, `resend`, `nc`, `acknodelay`, and `dscp`; unknown fields,
+  wrong types, malformed JSON, and trailing data fail closed before binding.
+  Values are clamped.
+- `--watch-stdin` exits when stdin reaches EOF or a read error. The mod keeps
+  the child's stdin pipe open and relies on this to stop the proxy when
+  Minecraft exits. Without it, stop the process with SIGINT/SIGTERM.
+- On Windows headless builds use the GUI subsystem, so manual runs must be
+  launched from cmd/PowerShell with stderr redirected to capture logs. There is
+  no console-subsystem build or log-file fallback.
+
+Then find your multiplayer server's guide to connecting through this method
+and connect using the address your server operator provides.
 
 ### Requirements
 
-- Linux: GTK4 and WebKitGTK 6.0 at runtime. GTK3 is not supported.
-- Windows: WebView2 runtime (normally preinstalled on Windows 10/11).
-- Clients connect with a DNS A record pointing at `127.0.0.1`.
+- Linux desktop: GTK4 and WebKitGTK 6.0 at runtime. GTK3 is not supported.
+- Windows desktop: WebView2 runtime (normally preinstalled on Windows 10/11).
+- macOS desktop: built-in WKWebView; the executable is unsigned and may need
+  manual Gatekeeper approval.
+- Headless (all OSes/architectures): no GUI runtime dependencies.
+- Mod: Fabric Loader or NeoForge with Minecraft 1.20.5+ and Java 21. The mod JAR
+  has no bundled runtime dependencies; SLF4J and the loader are provided by
+  Minecraft.
 
-There is no installer, no auto-start, and no tray icon. Minimizing keeps the
-proxy running; closing the window quits it.
+There is no installer, no auto-start, and no tray icon. Minimizing the desktop
+window keeps the proxy running; closing the window quits it. Clients connect
+with a DNS A record pointing at `127.0.0.1`.
 
 ## Server Admin Guide
 To allow players to connect with mc-gost, you need 4 components:
@@ -80,9 +139,15 @@ Example config.json:
 ```
 
 `version`, `host`, `port`, `crypt`, `key`, `datashard`, `parityshard`,
-`nocomp`, `smuxver`, and `mode` are server-authoritative. The UI can override
+`nocomp`, `smuxver`, and `mode` are server-authoritative. Clients can override
 only `mtu`, `sndwnd`, `rcvwnd`, `nodelay`, `interval`, `resend`, `nc`,
-`acknodelay`, and `dscp`, and those values are clamped.
+`acknodelay`, and `dscp`, and those values are clamped. Desktop uses its UI and
+settings file; the mod and standalone headless clients use the
+`headless.*` properties or `--overrides` JSON.
+
+The KCP key is public information that obfuscates traffic; it is not
+authentication. Safety comes from the fixed server-side forward target, GOST
+connection/rate limits, firewall rules, and operator controls.
 
 ### GOST on the Server
 
@@ -206,12 +271,15 @@ The container image is built for `linux/amd64` and `linux/arm64` by
 ## Developer Guide
 
 ### Inner Workings TL;DR
-1. When you open the app, it listens to 127.0.0.1:25565
-2. Minecraft client connects to 127.0.0.1:25565, app gets server name/domain from Minecraft handshake/
-3. Use the domain to discover DNS TXT + config from HTTPS.
-4. Create a new tunnel using the supplied config.
-5. Forward the TCP stream through the tunnel with GOST.
-6. Server-side GOST forwarder accepts the connection, translates it to TCP (and adds Proxy Protocol v2), and forwards it to the backend Minecraft server.
+1. When the client starts, it listens on 127.0.0.1:25565.
+2. Minecraft connects to 127.0.0.1:25565; the client gets the server
+   name/domain from the Minecraft handshake.
+3. It uses the domain to discover DNS TXT + config from HTTPS.
+4. It creates a new tunnel using the supplied config.
+5. It forwards the TCP stream through the tunnel with GOST.
+6. The server-side GOST forwarder accepts the connection, translates it to TCP
+   (and adds Proxy Protocol v2), and forwards it to the backend Minecraft
+   server.
 
 ### Build
 
@@ -220,22 +288,60 @@ npm --prefix frontend ci
 go run github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0 generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
 npm --prefix frontend run build
 
+# desktop (Wails, purego UI; CGO disabled)
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-  go build -tags purego,production -trimpath -o bin/mc-gost ./cmd/mc-gost
+  go build -tags purego,production -trimpath -o bin/mc-gost-desktop-linux-amd64 ./cmd/mc-gost
 
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
   go build -tags purego,production -trimpath -ldflags="-H windowsgui" \
-  -o bin/mc-gost.exe ./cmd/mc-gost
+  -o bin/mc-gost-desktop-windows-amd64.exe ./cmd/mc-gost
+
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+  go build -tags purego,production -trimpath -o bin/mc-gost-desktop-darwin-arm64 ./cmd/mc-gost
+
+# headless (pure Go CLI, no Wails; CGO disabled)
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -tags headless -trimpath -o bin/mc-gost-headless-linux-amd64 ./cmd/mc-gost
+
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+  go build -tags headless -trimpath -ldflags="-H windowsgui" \
+  -o bin/mc-gost-headless-windows-amd64.exe ./cmd/mc-gost
+
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+  go build -tags headless -trimpath -o bin/mc-gost-headless-darwin-arm64 ./cmd/mc-gost
 ```
 
 The frontend build copies static files and generated bindings into
-`internal/ui/assets`, which is embedded in the executable. `go build` alone
-works after that copy; the Wails CLI is only needed when Go service signatures
-change.
+`internal/ui/assets`, which is embedded only in desktop executables. The
+headless build imports no Wails, `internal/app`, `internal/ui`, frontend
+assets, or desktop settings. `go build` alone works after that copy; the Wails
+CLI is only needed when Go service signatures change.
 
-Release targets are Linux amd64/arm64 and Windows amd64/arm64. macOS is not a
-release target. Windows binaries are unsigned for the first release, so
-SmartScreen may warn on first launch; verify the published SHA-256 checksums.
+Release targets are Linux, Windows, and macOS on amd64 and arm64, with desktop
+and headless variants: 12 raw binaries total. The release also ships one
+universal `mc-gost-mod-<tag>.jar` and `checksums.txt`; there are no archives,
+installers, or `.app` bundles. Windows and macOS binaries are unsigned for the
+first release, so SmartScreen and Gatekeeper may warn; verify the published
+SHA-256 checksums.
+
+Mod build and tests (Java 21; the committed wrapper pins Gradle 9.9.4):
+
+```bash
+cd mod
+./gradlew test
+```
+
+Building the mod JAR needs the six headless binaries present first so their
+SHA-256 values can be baked into `mc-gost-manifest.properties`:
+
+```bash
+repo_root="$(git rev-parse --show-toplevel)"
+(cd mod && ./gradlew -Pversion=v0.1.0 -PheadlessDir="$repo_root/dist" assemble)
+```
+
+`assemble` runs the JAR metadata/no-dependency check and fails if either loader
+metadata, the six checksums, or the pinned HTTPS release URL is invalid.
+
 
 ### Releasing
 
@@ -248,16 +354,21 @@ git push origin v0.1.0
 ```
 
 `.github/workflows/release.yml` validates the tag, runs the full CI gate on the
-tagged commit (unit/E2E/race tests, vet, staticcheck, govulncheck, and fuzz
-smoke), cross-compiles the four plain executables, packages them with SHA-256
-checksums, and publishes a GitHub Release with the archives and `checksums.txt`.
-Tags with a suffix such as `v0.1.0-rc.1` are published as prereleases.
-Re-running the workflow updates the existing release.
+tagged commit (Go unit/E2E/headless/race/mod tests, vet, staticcheck,
+govulncheck, and fuzz smoke), cross-compiles the 12 raw executables, verifies
+the headless binary boundaries and smoke behavior, builds the universal mod JAR
+with six headless checksums embedded, and publishes a GitHub Release with the
+12 binaries, the mod JAR, and `checksums.txt`. Tags with a suffix such as
+`v0.1.0-rc.1` are published as prereleases. Re-running the workflow updates the
+existing release.
 
 ### Doctor
 
+`doctor` is available in the desktop and headless binaries:
+
 ```bash
-mc-gost doctor mc.example.com
+mc-gost-desktop-linux-amd64 doctor mc.example.com
+mc-gost-headless-linux-amd64 doctor mc.example.com
 ```
 
 The doctor checks the hostname, A/AAAA answers, TXT, HTTPS config validation and
@@ -265,9 +376,10 @@ redirects, that the tunnel endpoint resolves to a public address, and whether
 the system resolver returns loopback for well-known test names. Output is
 redacted. Server-side deployment is the operator's responsibility.
 
-On Windows the release binary uses the GUI subsystem. The `doctor` command
-attaches to the launching console automatically; if no console is available,
-use the Doctor panel in the app.
+On Windows the release binaries use the GUI subsystem. The desktop binary
+attaches to the launching console for `doctor`; headless manual runs use
+cmd/PowerShell with stderr redirected, and there is no console attach or
+log-file fallback.
 
 ### Security notes
 
@@ -282,12 +394,19 @@ use the Doctor panel in the app.
 - The server should enforce connection/rate limits and a firewall. A public KCP
   key does not prevent unauthorized use. KCP over UDP is inherently exposed to
   DDoS; rate-limit UDP and monitor bandwidth and session counts at the server.
+- The mod downloads only HTTPS GitHub release URLs baked into the JAR, verifies
+  the baked SHA-256 for the matching `<os>.<arch>` headless binary before
+  installing or executing it, and never accepts a download URL from user
+  config. A checksum mismatch disables the launch.
 
 ### Tests
 
 ```bash
 go test ./internal/... ./e2e/... ./cmd/proxyprotov2udp-to-tcp
+go test -tags headless ./cmd/mc-gost
 go test -race ./internal/... ./cmd/proxyprotov2udp-to-tcp
+go test -race -tags headless ./cmd/mc-gost
+(cd mod && ./gradlew test)
 go vet ./...
 ```
 

@@ -1,0 +1,26 @@
+modLoader = "javafml"
+loaderVersion = "[0,)"
+license = "MIT"
+issueTrackerURL = "https://github.com/NathanAdhitya/mc-gost/issues"
+
+[[mods]]
+modId = "mcgost"
+version = "${version}"
+displayName = "mc-gost"
+authors = "NathanAdhitya"
+description = "Downloads, verifies, and launches the mc-gost headless proxy."
+displayTest = "IGNORE_ALL_VERSION"
+
+[[dependencies.mcgost]]
+modId = "neoforge"
+type = "required"
+versionRange = "[0,)"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.mcgost]]
+modId = "minecraft"
+type = "required"
+versionRange = "[1.20.5,)"
+ordering = "NONE"
+side = "CLIENT"

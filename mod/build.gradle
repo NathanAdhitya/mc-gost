@@ -1,0 +1,247 @@
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+
+plugins {
+    id 'java-library'
+}
+
+group = 'dev.mcgost'
+version = providers.gradleProperty('version').orElse('dev').get()
+def modVersion = version.toString()
+// Git release tags carry a leading "v", but Fabric's semantic-version parser
+// rejects it in mod metadata. Keep the full tag for the manifest/URL and use
+// the numeric version in Fabric/NeoForge metadata.
+def metadataVersion = (modVersion.startsWith('v') && modVersion.length() > 1 &&
+        Character.isDigit(modVersion.charAt(1))) ? modVersion.substring(1) : modVersion
+
+base {
+    archivesName = 'mc-gost-mod'
+}
+
+repositories {
+    mavenCentral()
+    maven {
+        name = 'Fabric'
+        url = uri('https://maven.fabricmc.net/')
+    }
+    maven {
+        name = 'NeoForged'
+        url = uri('https://maven.neoforged.net/releases')
+    }
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 21
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-Xlint:all']
+}
+
+dependencies {
+    compileOnly('net.fabricmc:fabric-loader:0.20.1') {
+        transitive = false
+    }
+    compileOnly('net.neoforged.fancymodloader:loader:4.0.45') {
+        transitive = false
+    }
+    compileOnly('net.neoforged:mergetool:2.0.7:api') {
+        transitive = false
+    }
+    compileOnly 'org.slf4j:slf4j-api:2.0.20'
+
+    testImplementation platform('org.junit:junit-bom:5.14.5')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('processResources') {
+    inputs.property('version', metadataVersion)
+    filesMatching('fabric.mod.json') {
+        expand(version: metadataVersion)
+    }
+    filesMatching('META-INF/neoforge.mods.toml') {
+        expand(version: metadataVersion)
+    }
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+
+def manifestPlatforms = [
+    'linux.amd64': 'mc-gost-headless-linux-amd64',
+    'linux.arm64': 'mc-gost-headless-linux-arm64',
+    'windows.amd64': 'mc-gost-headless-windows-amd64.exe',
+    'windows.arm64': 'mc-gost-headless-windows-arm64.exe',
+    'darwin.amd64': 'mc-gost-headless-darwin-amd64',
+    'darwin.arm64': 'mc-gost-headless-darwin-arm64',
+]
+
+def headlessDir = providers.gradleProperty('headlessDir')
+    .orElse(providers.environmentVariable('MC_GOST_HEADLESS_DIR'))
+def generatedManifestDir = layout.buildDirectory.dir('generated/mod-manifest')
+def githubRepository = 'NathanAdhitya/mc-gost'
+
+def generateModManifest = tasks.register('generateModManifest') {
+    group = 'build'
+    description = 'Generates mc-gost-manifest.properties from the six headless release binaries.'
+    inputs.property('releaseTag', modVersion)
+    inputs.property('headlessDir', headlessDir.orElse(''))
+    outputs.dir(generatedManifestDir)
+    outputs.upToDateWhen { false }
+
+    doLast {
+        String tag = modVersion
+        if (!(tag ==~ /[A-Za-z0-9][A-Za-z0-9._+-]{0,127}/)) {
+            throw new GradleException("Release tag/version is not a safe manifest tag: ${tag}")
+        }
+        String rootPath = headlessDir.isPresent() ? headlessDir.get() : null
+        Path root = rootPath == null ? null : file(rootPath).toPath()
+        if (root == null) {
+            throw new GradleException(
+                'Headless binaries are required to build the mod JAR. ' +
+                'Pass -PheadlessDir=<dir> or set MC_GOST_HEADLESS_DIR.')
+        }
+        if (!Files.isDirectory(root)) {
+            throw new GradleException("Headless binary directory does not exist: ${root}")
+        }
+        String baseUrl = "https://github.com/${githubRepository}/releases/download/${tag}"
+        List<String> lines = new ArrayList<String>()
+        lines.add("releaseTag=${tag}")
+        lines.add("baseUrl=${baseUrl}")
+        def digest = MessageDigest.getInstance('SHA-256')
+        manifestPlatforms.each { platformKey, fileName ->
+            Path file = root.resolve(fileName)
+            if (!Files.isRegularFile(file)) {
+                throw new GradleException("Missing headless binary for ${platformKey}: ${file}")
+            }
+            digest.reset()
+            java.io.InputStream input = Files.newInputStream(file)
+            try {
+                byte[] buffer = new byte[64 * 1024]
+                int read
+                while ((read = input.read(buffer)) != -1) {
+                    digest.update(buffer, 0, read)
+                }
+            } finally {
+                input.close()
+            }
+            byte[] hash = digest.digest()
+            StringBuilder hex = new StringBuilder(hash.length * 2)
+            for (byte value : hash) {
+                int unsigned = value & 0xFF
+                hex.append(Character.forDigit(unsigned >>> 4, 16))
+                hex.append(Character.forDigit(unsigned & 0x0F, 16))
+            }
+            lines.add("sha256.${platformKey}=${hex}")
+        }
+        Path outputDir = generatedManifestDir.get().asFile.toPath()
+        Files.createDirectories(outputDir)
+        Files.writeString(
+            outputDir.resolve('mc-gost-manifest.properties'),
+            String.join('\n', lines) + '\n',
+            StandardCharsets.UTF_8)
+    }
+}
+
+def jarTask = tasks.named('jar', org.gradle.api.tasks.bundling.Jar)
+jarTask.configure {
+    dependsOn generateModManifest
+    archiveFileName = "mc-gost-mod-${modVersion}.jar"
+    from(generatedManifestDir) {
+        include 'mc-gost-manifest.properties'
+        into '/'
+    }
+}
+
+def verifyModJar = tasks.register('verifyModJar') {
+    group = 'verification'
+    description = 'Checks JAR loader metadata, the six-hash manifest, and bundled classes.'
+    dependsOn jarTask
+
+    doLast {
+        File jarFile = jarTask.get().archiveFile.get().asFile
+        Set<String> entries = new TreeSet<String>()
+        new ZipFile(jarFile).withCloseable { zip ->
+            Enumeration<? extends ZipEntry> zipEntries = zip.entries()
+            while (zipEntries.hasMoreElements()) {
+                ZipEntry entry = zipEntries.nextElement()
+                if (!entry.isDirectory()) {
+                    entries.add(entry.name)
+                }
+            }
+        }
+        Set<String> required = new TreeSet<String>(Arrays.asList(
+            'META-INF/MANIFEST.MF',
+            'META-INF/neoforge.mods.toml',
+            'fabric.mod.json',
+            'mc-gost-manifest.properties',
+            'dev/mcgost/mod/fabric/McGostFabricEntrypoint.class',
+            'dev/mcgost/mod/neoforge/McGostNeoForgeEntrypoint.class',
+            'dev/mcgost/mod/McGostMod.class'
+        ))
+        Set<String> missing = new TreeSet<String>(required)
+        missing.removeAll(entries)
+        if (!missing.isEmpty()) {
+            throw new GradleException("Mod JAR is missing required entries: ${missing}")
+        }
+        List<String> forbidden = new ArrayList<String>()
+        entries.each { String name ->
+            if (name.endsWith('.jar') || name.startsWith('org/') || name.startsWith('com/') ||
+                name.startsWith('net/') || name.startsWith('META-INF/services/')) {
+                forbidden.add(name)
+            }
+            if (name.endsWith('.class') && !name.startsWith('dev/mcgost/mod/')) {
+                forbidden.add(name)
+            }
+        }
+        if (!forbidden.isEmpty()) {
+            throw new GradleException("Mod JAR bundles forbidden entries: ${forbidden}")
+        }
+        new ZipFile(jarFile).withCloseable { zip ->
+            String fabric = zip.getInputStream(zip.getEntry('fabric.mod.json')).getText('UTF-8')
+            if (!fabric.contains('"environment": "client"') ||
+                !fabric.contains('"minecraft": ">=1.20.5"') ||
+                !fabric.contains("\"version\": \"${metadataVersion}\"")) {
+                throw new GradleException('fabric.mod.json is not client-only with Minecraft >=1.20.5')
+            }
+            String neo = zip.getInputStream(zip.getEntry('META-INF/neoforge.mods.toml')).getText('UTF-8')
+            if (!neo.contains('side = "CLIENT"') || !neo.contains('versionRange = "[1.20.5,)"') ||
+                !neo.contains("version = \"${metadataVersion}\"")) {
+                throw new GradleException('neoforge.mods.toml is not client-only with Minecraft >=1.20.5')
+            }
+            String manifest = zip.getInputStream(zip.getEntry('mc-gost-manifest.properties')).getText('UTF-8')
+            Properties properties = new Properties()
+            properties.load(new StringReader(manifest))
+            int hashCount = 0
+            for (Object keyObject : properties.keySet()) {
+                String key = keyObject.toString()
+                if (key.startsWith('sha256.')) {
+                    hashCount++
+                    if (!(properties.getProperty(key) ==~ /[0-9a-f]{64}/)) {
+                        throw new GradleException("Invalid SHA-256 value for ${key}")
+                    }
+                }
+            }
+            String tag = modVersion
+            if (hashCount != 6 ||
+                properties.getProperty('releaseTag') != tag ||
+                properties.getProperty('baseUrl') !=
+                    "https://github.com/${githubRepository}/releases/download/${tag}") {
+                throw new GradleException('mc-gost-manifest.properties is incomplete or not pinned')
+            }
+        }
+    }
+}
+
+tasks.named('assemble') {
+    dependsOn verifyModJar
+}

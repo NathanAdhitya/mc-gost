@@ -276,6 +276,11 @@ type DNSResult struct {
 	Detail string
 }
 
+// DNSFilterBanner explains a failed loopback-name diagnostic to desktop and
+// headless users.
+const DNSFilterBanner = "Your DNS resolver or router may block hostnames that resolve to 127.0.0.1. " +
+	"Minecraft may not resolve the bridge subdomain. A hosts-file entry can work around this."
+
 // CheckDNSFilter resolves well-known public names that should point at
 // 127.0.0.1. A blocked or rewritten answer means the system resolver or router
 // may also rewrite the bridge subdomain. This is a diagnostic only.

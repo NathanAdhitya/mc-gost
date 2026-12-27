@@ -1,11 +1,19 @@
 # AGENTS.md
 
-This repository builds **mc-gost**, a desktop Minecraft Java reverse proxy.
+This repository builds **mc-gost**, a Minecraft Java reverse proxy client with
+two variants and a launcher mod:
 
-The user runs the app in the background, connects Minecraft to a subdomain whose
-A record points at `127.0.0.1`, and the app forwards that connection through a
-GOST KCP tunnel to a server-side GOST forwarder, which sends HAProxy PROXY v2 to
-the real Minecraft server.
+- **desktop:** the Wails application with status, logs, settings, and overrides
+  edited in its UI;
+- **headless:** a pure Go command-line process with no Wails, HTTP UI, or
+  settings file;
+- **mod:** one universal Fabric/NeoForge JAR that downloads, verifies, and
+  launches the matching headless binary.
+
+The user connects Minecraft to a subdomain whose A record points at
+`127.0.0.1`, and the client forwards that connection through a GOST KCP tunnel
+to a server-side GOST forwarder, which sends HAProxy PROXY v2 to the real
+Minecraft server.
 
 Read `DESIGN.md` before changing architecture, protocol handling, discovery, or
 security code.
@@ -21,16 +29,15 @@ security code.
    - Do not add alternative GOST application protocols or a second tunnel mode
      without an explicit design change.
 
-2. **Release targets are only:**
-   - Linux amd64
-   - Linux arm64
-   - Windows amd64
-   - Windows arm64
-   - macOS is not a release target.
-   - Ship plain executables only. No installers, MSI/NSIS, `.deb`, `.rpm`,
-     AppImage, or WebView2 bootstrapper.
-   - No auto-start/start-at-login. No tray icon. The app keeps running while
-     its window is minimized; closing the window quits.
+2. **Release targets and artifacts:**
+   - Linux amd64, Linux arm64, Windows amd64, Windows arm64, macOS amd64,
+     macOS arm64.
+   - Two variants per OS/arch: desktop (Wails) and headless (pure Go CLI).
+   - Ship plain executables only: 12 raw binaries, one universal mod JAR, and
+     `checksums.txt`. No archives, installers, MSI/NSIS, `.deb`, `.rpm`,
+     AppImage, WebView2 bootstrapper, or `.app` bundles.
+   - No auto-start/start-at-login. No tray icon. The desktop app keeps running
+     while its window is minimized; closing the window quits.
 
 3. **TXT is a pointer, never the config or secret store.**
    - TXT contains only the config URL, in the form
@@ -67,8 +74,35 @@ security code.
 7. **Bound everything.**
    - Frame sizes, host lengths, TXT size, config size, URL length, redirects,
      DNS/HTTP/dial timeouts, active connections, per-domain connections, status
-     pings, caches, log lines, and KCP sessions all have hard limits.
+     pings, caches, log lines, KCP sessions, override arguments, config files,
+     downloads, and child shutdown waits all have hard limits.
    - See the limits table in `DESIGN.md`.
+
+8. **Variant ownership and mod launcher:**
+   - **Headless** has no Wails, embedded frontend, HTTP server, browser UI,
+     token, or settings file. It logs to stderr and is configured only by
+     flags: `--listen-port`, `--overrides <json>`, and `--watch-stdin`.
+   - When launched by the mod, `config/mc-gost.properties` is the source of
+     truth for headless overrides and listen port. The mod passes them as
+     flags. Blank override values mean "use the server value".
+   - **Desktop** is a separate manual download. Its UI and `settings.json` own
+     its overrides and listen port. The mod never downloads, launches, or
+     configures desktop.
+   - The mod is a single universal client JAR for Fabric and NeoForge with both
+     `fabric.mod.json` and `META-INF/neoforge.mods.toml`. It targets Java 21
+     and Minecraft 1.20.5+ (client only), uses no Minecraft classes, bundles no
+     runtime dependencies, and keeps loader APIs in thin entrypoint wrappers.
+   - The mod catches `Throwable` at entrypoint and worker boundaries, logs with
+     SLF4J, and never crashes Minecraft. Download, checksum, platform, config,
+     port, or child failures disable the launch for that session with a clear
+     log message.
+   - The mod downloads only HTTPS GitHub release URLs baked into the JAR at
+     build time, verifies the baked SHA-256 for the matching headless
+     `<os>.<arch>` binary before installation or execution, and rejects
+     checksum mismatches. No user config selects a download URL.
+   - The mod keeps the child's stdin pipe open, launches with `--watch-stdin`,
+     and on JVM shutdown closes stdin first, waits a bounded time, then calls
+     `destroy()`/`destroyForcibly()`.
 
 ## Dependencies and versions
 
@@ -76,7 +110,9 @@ Use these exact major/minor lines unless a deliberate upgrade is made:
 
 ```text
 Go                    1.27.x
-Wails                 v3.2.0 (CLI and framework pinned exactly)
+Wails                 v3.2.0 (CLI and framework pinned exactly; desktop only)
+Java                  21 (mod compile target)
+Gradle                9.9.4 via mod/gradlew wrapper (mod builds and CI)
 go-gost/x             v0.34.6
 go-gost/core          v0.6.1
 golang.org/x/net      current pinned release
@@ -85,69 +121,104 @@ golang.org/x/net      current pinned release
 Do **not** import `github.com/go-gost/gost`; it is a CLI module and is not
 importable at `v3.3.3`. Use `x` + `core` for the client and E2E helpers. The
 server-side GOST forwarder and the Minecraft upstream are external; this
-repository delivers the client and a self-contained E2E fixture, not a server
-deployment.
+repository delivers the client, the mod launcher, and a self-contained E2E
+fixture, not a server deployment.
 
-Wails v3.1 purego is experimental. Pin exact versions. Keep the Wails UI layer
-thin; core packages must build and test without Wails and without CGO.
+Wails v3.2 purego is experimental and applies only to the desktop variant. Pin
+exact versions. Keep the Wails UI layer thin; core packages and the headless
+binary must build and test without Wails and without CGO. The mod has no
+bundled runtime dependencies: Fabric Loader, NeoForge/FML, and SLF4J are
+`compileOnly` dependencies provided by the game/loader.
 
 ## Expected repository layout
 
 ```text
-cmd/mc-gost/              Wails app entry point and `doctor` subcommand
-internal/app/             lifecycle, window state, single instance, settings
+cmd/mc-gost/              common entry/doctor, desktop and headless entry files
+internal/app/             desktop lifecycle, window state, single instance, settings
 internal/proxy/           listener, accept loop, handshake replay, pipe
 internal/mcproto/         bounded Minecraft handshake parser
 internal/discovery/       DNS TXT lookup and HTTPS config client
-internal/config/          schema, merge, validation, clamping
+internal/config/          schema, merge, validation, clamping, CLI override JSON
 internal/gosttunnel/      KCP dialer, metadata layering, lifecycle
 internal/security/        domain, URL, IP, redirect validation
-internal/logging/         bounded ring buffer, redaction, rotation
-internal/settings/        persisted overrides and UI settings
-internal/ui/              Wails service bindings
-frontend/                 simple status/log/settings UI
+internal/logging/         bounded ring, rotation, stderr writer, redaction
+internal/settings/        desktop persisted overrides and UI settings
+internal/ui/              Wails service bindings (desktop only)
+frontend/                 desktop status/log/settings UI
+mod/                      universal Fabric/NeoForge launcher and JUnit tests
 e2e/                      self-contained integration tests
 e2e/gostserver/           minimal GOST forward+KCP fixture for client tests
 .github/workflows/        CI and release
 ```
 
 The proxy core must remain usable from tests and from `mc-gost doctor` without
-starting a Wails window.
+starting a Wails window. The headless build must not import `internal/app`,
+`internal/ui`, any Wails package, or embedded frontend assets.
 
 ## Build and test commands
 
 Target commands after scaffolding:
 
 ```bash
-# frontend and bindings
+# frontend and bindings (desktop only)
 npm ci
 wails3 generate bindings
 npm run build
 
-# core tests (no Wails, no CGO required)
+# core and headless tests (no Wails, no CGO required)
 go test ./internal/... ./e2e/...
+go test -tags headless ./cmd/mc-gost
 go test -race ./internal/...
 go vet ./...
 staticcheck ./...
 govulncheck ./...
 
-# Linux build (CGO disabled, purego UI)
+# mod unit tests (no Minecraft client required)
+(cd mod && ./gradlew test)
+
+# Linux desktop build (CGO disabled, purego UI)
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
   go build -tags purego,production -trimpath ./cmd/mc-gost
 
-# Windows build
+# Headless build (no Wails)
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -tags headless -trimpath ./cmd/mc-gost
+
+# Windows desktop and headless builds
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
   go build -tags purego,production -trimpath -ldflags="-H windowsgui" ./cmd/mc-gost
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+  go build -tags headless -trimpath -ldflags="-H windowsgui" ./cmd/mc-gost
+
+# macOS builds cross-compile from Linux with CGO disabled
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+  go build -tags purego,production -trimpath ./cmd/mc-gost
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
+  go build -tags headless -trimpath ./cmd/mc-gost
 ```
 
-Linux needs GTK4 + WebKitGTK 6.0 at runtime; GTK3 is not supported. Windows needs
-the WebView2 runtime. These are OS/runtime dependencies; they are not bundled
-into the executable.
+Linux desktop needs GTK4 + WebKitGTK 6.0 at runtime; GTK3 is not supported.
+Windows desktop needs the WebView2 runtime. macOS desktop uses the built-in
+WKWebView and is an unsigned, unbundled executable. Headless has no GUI
+runtime dependency on any OS. These OS/runtime dependencies are not bundled into
+the executables.
+
+Windows headless is built with `-H windowsgui` too. Manual Windows headless
+runs are supported only from cmd/PowerShell (redirect stdout/stderr to capture
+logs); do not add a console-subsystem build, console attachment, or log-file
+fallback. The mod captures stdout/stderr through pipes.
 
 ## Coding rules
 
 - Keep the proxy core independent of Wails. Wails services only translate
-  state and settings to/from the frontend.
+  state and settings to/from the frontend. The desktop variant alone links
+  Wails and the embedded frontend.
+- Headless must not import Wails, `internal/app`, `internal/ui`, or frontend
+  assets. It wires the core directly, logs to stderr, reads no settings file,
+  and reads configuration only from validated flags.
+- Headless `--overrides` JSON is parsed strictly, rejects unknown keys and
+  trailing data, and clamps values with `config.ClampOverrides`. `--listen-port`
+  must be 1-65535. Server-authoritative config fields cannot be overridden.
 - Use `context.Context` for all network and filesystem work.
 - Close every connection, response body, file, and listener on every path.
 - Use table-driven tests. Add fuzz targets for handshake, TXT, URL, and JSON
@@ -163,6 +234,38 @@ into the executable.
   UI. Use text rendering, not HTML, for untrusted hostnames and log text.
 - Do not add UI bindings that fetch arbitrary URLs or execute commands.
 - Do not log packet payloads.
+
+## Mod launcher rules
+
+- One universal JAR must load on Fabric and NeoForge clients via
+  `fabric.mod.json` and `META-INF/neoforge.mods.toml`. Keep separate thin
+  loader entrypoints around one Minecraft-free Java core; do not put Fabric
+  and NeoForge APIs in shared code.
+- `--release 21`. Only `compileOnly` loader/NeoForge/SLF4J dependencies and
+  test-only JUnit dependencies. The JAR must contain no bundled third-party
+  classes.
+- Require Minecraft 1.20.5+ on both loaders (Fabric metadata must not use `*`).
+  Purpose: prevent Java 21 class-version crashes on older Java runtimes.
+- Wrap entrypoint and daemon-worker code in `catch (Throwable)`. No mod error
+  may escape to Minecraft or the loader. Log with SLF4J, and fall back to
+  stderr only if logging itself fails.
+- The mod launches only the headless variant. It never downloads or launches
+  the desktop binary.
+- Auto-create `config/mc-gost.properties` with `enabled=true`,
+  `headless.listenPort=25565`, and blank KCP override keys. Parse with an
+  explicit size cap and UTF-8. Only explicitly set overrides go into the
+  `--overrides` JSON. Explicit zero/false must be preserved. Invalid syntax,
+  port, or unreadable config logs an error and does not launch.
+- Use the baked manifest for release tag, HTTPS GitHub base URL, and SHA-256 of
+  the six headless `<os>.<arch>` binaries. Never accept a URL from config.
+  Follow only HTTPS redirects (no HTTP downgrade), bound time/download size,
+  verify SHA-256 before installing, write via temp file + atomic move, set
+  POSIX owner-execute, and cache by tag + checksum so running binaries are never
+  overwritten. Use a `FileChannel` lock for concurrent launches.
+- Keep stdin open on the child with `--watch-stdin`; forward merged
+  stdout/stderr to SLF4J. On shutdown, close stdin, wait at most 5 seconds, then
+  `destroy()` and `destroyForcibly()`. Do not log packet payloads or config
+  bodies; the mod config contains only safe overrides.
 
 ## KCP implementation rules
 
@@ -262,14 +365,13 @@ are spoofable.
   names that resolve to `127.0.0.1` (`localtest.me`, `lvh.me`,
   `127.0.0.1.nip.io`, `127-0-0-1.sslip.io`, or `localhost.direct`). Expected
   result: `127.0.0.1`. If the lookups are blocked, fail, or return a
-  non-loopback address, show a **dismissable warning** that DNS rebinding
-  protection may prevent the bridge subdomain from resolving. Continue normal
-  startup; do not block the listener, config fetch, or tunnel work.
-  This is a DNS-filter diagnostic, not a test of the app's public-IP
-  classifier.
+  non-loopback address, desktop shows a **dismissable warning** and headless
+  logs the warning text. Continue normal startup; do not block the listener,
+  config fetch, or tunnel work. Headless does not persist dismissal. This is a
+  DNS-filter diagnostic, not a test of the client's public-IP classifier.
 - At discovery time, if the actual config or tunnel host resolves to
-  loopback/private space, show an actionable error, including the wildcard-A
-  cause when relevant.
+  loopback/private space, report an actionable error (desktop UI or headless
+  stderr log), including the wildcard-A cause when relevant.
 
 ## First-ping status response
 
@@ -309,45 +411,94 @@ Required coverage:
   `lvh.me`, `127.0.0.1.nip.io`, `127-0-0-1.sslip.io`, `localhost.direct`.
   Verify they are rejected as config or tunnel endpoints at dial time.
 - Startup DNS-filter diagnostic: blocked/failed loopback-name lookups produce
-  a dismissable warning; the app still binds, fetches config, and serves
-  traffic. Dismissing the warning changes nothing else.
+  a dismissable desktop warning and a headless stderr log warning; the client
+  still binds, fetches config, and serves traffic. Desktop dismissal changes
+  nothing else; headless has no dismissal state.
 - Synthetic first-ping status response: correct packet framing, bounded JSON,
   pong, close, and no synthetic login/transfer response.
 - KCP generation/health: simulate a NAT drop while a status/idle stream is
   open; verify the next login creates a fresh session immediately, the tainted
   entry is excluded, and old streams drain/close without blocking new work.
-- No-tray behavior: minimize keeps the proxy running; closing the window quits
-  and closes the listener.
+- Desktop no-tray behavior: minimize keeps the proxy running; closing the
+  window quits and closes the listener.
+- Headless CLI:
+  - build with `-tags headless`; verify `go list -deps` and binary build info
+    contain no Wails, `internal/ui`, `internal/app`, or frontend assets;
+  - verify no `settings.json` or log file is read or created;
+  - strict `--overrides` JSON parsing (unknown keys, wrong types, trailing
+    data, size cap, absent vs explicit zero/false) and clamping;
+  - invalid flags/port fail before binding; port conflict exits nonzero with a
+    clear stderr error;
+  - stdin watcher EOF/read-error shutdown; built-binary integration with a
+    stdin pipe exits 0, releases the listener, and closes active connections;
+    signal shutdown and already-closed stdin;
+  - Linux binary has no GTK/WebKit/X11/Wayland dynamic dependencies.
+- Mod launcher (JUnit, no Minecraft):
+  - both metadata files target client and require Minecraft 1.20.5+; no
+    bundled runtime classes;
+  - embedded manifest has release tag, pinned HTTPS base URL, and exactly the
+    six headless `<os>.<arch>` SHA-256 values; the mod never requests desktop
+    assets;
+  - OS/arch mapping, unsupported platforms, config defaults/auto-create,
+    invalid config, blank vs explicit zero/false override serialization;
+  - installer cache hit/miss, file lock serialization, temp file + atomic
+    install, size cap, timeouts, HTTPS-only redirects, checksum match/mismatch
+    (never install or execute a mismatch), POSIX execute bit;
+  - `Throwable` containment at entrypoint/bootstrap/worker, with no process
+    started after failure;
+  - fake-child supervisor tests: output forwarding, stdin kept open, shutdown
+    closes stdin before `destroy`, bounded forced fallback.
 - E2E: real DNS packets (miekg/dns), real TLS config server, real GOST
   `forward+kcp` fixture, mock Minecraft client/server, PROXY v2 assertion.
 - Fuzz parsers; race detector; goroutine/heap leak checks; optional soak test
   with packet loss and source-port churn.
 
 A small manual real-client acceptance pass before release is required; it is
-not a CI dependency.
+not a CI dependency. Include Fabric 1.20.5+ and NeoForge 1.20.5+ with the
+universal mod JAR (download, verify, cache hit, offline failure,
+`enabled=false`, overrides, clean Minecraft exit, killed JVM), headless and
+desktop on each release OS/arch, and macOS Gatekeeper behavior.
 
 ## CI and release
 
 - Build on one Ubuntu runner.
-- Matrix: linux/amd64, linux/arm64, windows/amd64, windows/arm64.
-- No macOS artifacts, jobs, signing, or notarization.
-- Build frontend/bindings once, then cross-compile with `CGO_ENABLED=0` and
-  `-tags purego,production`.
-- Artifacts: plain Linux binary in `tar.gz`, plain Windows `.exe` in `zip`,
-  `checksums.txt`. No installers.
-- Run unit, E2E, fuzz smoke, lint, race, and govulncheck before packaging.
+- Cross-compile 12 raw binaries: linux/windows/darwin × amd64/arm64 ×
+  desktop/headless. No macOS-specific jobs, signing, or notarization.
+- Build frontend/bindings once. Desktop uses `CGO_ENABLED=0` and
+  `-tags purego,production`; headless uses `CGO_ENABLED=0` and `-tags headless`.
+  Windows uses `-H windowsgui` for both variants.
+- Verify the headless binary links no Wails/UI/frontend package and runs on
+  Linux without GTK/WebKit/X11/Wayland libraries, including a stdin-EOF smoke.
+- Artifacts: 12 raw binaries, `mc-gost-mod-<tag>.jar`, and `checksums.txt`. No
+  archives, installers, or `.app` bundles. Build the mod after the binaries,
+  embedding the six headless binary hashes; final checksums cover all binaries
+  and the JAR.
+- Run Go unit/E2E/headless tests, Java mod tests, fuzz smoke, lint, race, and
+  govulncheck before packaging.
 - The GOST forwarder is an E2E fixture, not a server deliverable.
-- Windows Authenticode signing is not available for the first release. Ship
-  unsigned Windows binaries and document the expected SmartScreen warning.
-- Pin GitHub Actions and tool versions. Do not put secrets in PR workflows.
+- Windows Authenticode signing and Apple signing/notarization are not available
+  for the first release. Ship unsigned binaries and document the expected
+  SmartScreen and Gatekeeper warnings.
+- Pin GitHub Actions, Go, Node, JDK, and Gradle tool versions. Do not put
+  secrets in PR workflows.
 
 ## Do not
 
-- Do not add macOS release support.
 - Do not add auto-start/start-at-login.
-- Do not add installers or packaging formats; ship plain binaries.
+- Do not add installers, archive bundles, `.app` bundles, or other packaging
+  formats; ship the raw executables, mod JAR, and checksums.
 - Do not add client-chosen tunnel targets or an alternative application
   protocol.
+- Do not add Wails, an embedded frontend, an HTTP server/control panel, or
+  `settings.json` handling to the headless variant.
+- Do not add a console-subsystem build, console attach, or log-file fallback
+  for Windows headless; keep `-H windowsgui`.
+- Do not let the mod download, launch, or configure the desktop variant.
+- Do not add runtime dependencies or Minecraft classes to the mod, or require
+  Minecraft versions below 1.20.5.
+- Do not download or execute a mod-managed binary without the baked SHA-256
+  check, or accept a download URL from config.
+- Do not let a mod error escape into Minecraft or the mod loader.
 - Do not put the config JSON or KCP key in DNS TXT.
 - Do not allow a redirect without revalidating its destination.
 - Do not use resolve-then-dial hostname checks.

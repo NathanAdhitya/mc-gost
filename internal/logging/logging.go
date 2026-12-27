@@ -4,6 +4,7 @@ package logging
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -210,16 +211,23 @@ func (f *File) Path() string {
 	return f.path
 }
 
-// Logger writes to a ring and, optionally, a file.
+// Logger writes to a ring and, optionally, a file or a caller-provided writer.
 type Logger struct {
-	ring *Ring
-	file *File
-	mu   sync.Mutex
+	ring   *Ring
+	file   *File
+	writer io.Writer
+	mu     sync.Mutex
 }
 
 // New creates a logger. Either argument may be nil.
 func New(ring *Ring, file *File) *Logger {
 	return &Logger{ring: ring, file: file}
+}
+
+// NewWriter creates a logger that writes bounded lines to w. It creates no
+// ring or log file; headless mode uses this with os.Stderr.
+func NewWriter(w io.Writer) *Logger {
+	return &Logger{writer: w}
 }
 
 // Ring returns the log ring.
@@ -250,9 +258,15 @@ func (l *Logger) log(level, format string, args ...any) {
 	if l.ring != nil {
 		l.ring.Add(level, msg)
 	}
-	if l.file != nil {
+	if l.file != nil || l.writer != nil {
+		line := fmt.Sprintf("%s %-5s %s\n", time.Now().Format(time.RFC3339), strings.ToUpper(level), msg)
 		l.mu.Lock()
-		fmt.Fprintf(l.file, "%s %-5s %s\n", time.Now().Format(time.RFC3339), strings.ToUpper(level), msg)
+		if l.file != nil {
+			_, _ = io.WriteString(l.file, line)
+		}
+		if l.writer != nil {
+			_, _ = io.WriteString(l.writer, line)
+		}
 		l.mu.Unlock()
 	}
 }

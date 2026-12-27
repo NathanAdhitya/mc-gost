@@ -1,6 +1,8 @@
 package logging
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -365,3 +367,43 @@ func TestLoggerBoundsFileMessages(t *testing.T) {
 		t.Errorf("log line length = %d, want at most %d", len(data), maxMessage+64)
 	}
 }
+
+func TestWriterLogger(t *testing.T) {
+	var buf bytes.Buffer
+	logger := NewWriter(&buf)
+	if logger.Ring() != nil {
+		t.Error("writer logger created a ring")
+	}
+	if logger.FilePath() != "" {
+		t.Errorf("writer logger FilePath = %q, want empty", logger.FilePath())
+	}
+	logger.Infof("hello %s", "world")
+	logger.Warnf("key=%s", RedactKey("super-secret-key"))
+	logger.Infof("%s", strings.Repeat("z", 10*maxMessage))
+
+	out := buf.String()
+	if !strings.Contains(out, "INFO  hello world") {
+		t.Errorf("writer output missing info line:\n%s", out)
+	}
+	if !strings.Contains(out, "WARN  key=********") {
+		t.Errorf("writer output missing redacted warning:\n%s", out)
+	}
+	if strings.Contains(out, "super-secret-key") {
+		t.Errorf("writer output leaked key:\n%s", out)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if len(line) > maxMessage+64 {
+			t.Errorf("writer line length = %d, want at most %d", len(line), maxMessage+64)
+		}
+	}
+
+	var nilWriter *Logger
+	nilWriter.Infof("ignored")
+	nilWriter.Close()
+	NewWriter(nil).Infof("nil writer is ignored")
+	NewWriter(errWriter{}).Infof("write errors are ignored")
+}
+
+type errWriter struct{}
+
+func (errWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
