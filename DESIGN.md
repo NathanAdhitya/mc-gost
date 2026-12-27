@@ -1392,7 +1392,7 @@ No archives, installers, or `.app` bundles.
 `ci.yml` on push/PR (and called by the release workflow):
 
 1. Ubuntu 24.04 runner.
-2. Setup Go 1.27.x, Node 26, JDK 21, and use the committed Gradle 9.9.4
+2. Setup Go 1.27.5, Node 26, JDK 21, and use the committed Gradle 9.9.4
    wrapper distribution; enable Go, npm, and Gradle caches.
 3. `npm ci`, generate Wails bindings, `npm run build` once.
 4. `go test ./internal/... ./e2e/...`; `go test -tags headless ./cmd/mc-gost`;

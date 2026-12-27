@@ -109,7 +109,7 @@ security code.
 Use these exact major/minor lines unless a deliberate upgrade is made:
 
 ```text
-Go                    1.27.x
+Go                    1.27.5
 Wails                 v3.2.0 (CLI and framework pinned exactly; desktop only)
 Java                  21 (mod compile target)
 Gradle                9.9.4 via mod/gradlew wrapper (mod builds and CI)
