@@ -26,6 +26,10 @@ type Options struct {
 	// SkipDNSDiagnostic disables the startup DNS-filter lookup. It exists for
 	// tests; production leaves it false.
 	SkipDNSDiagnostic bool
+	// DNSLookup overrides the resolver used by the startup DNS-filter
+	// diagnostic. nil uses the system resolver; tests inject deterministic
+	// results.
+	DNSLookup security.LookupFunc
 }
 
 // Status is the combined UI status.
@@ -70,6 +74,7 @@ type App struct {
 	policy       *security.Policy
 
 	dnsWarning string
+	dnsDone    chan struct{}
 	notice     string
 	startErr   error
 	started    bool
@@ -78,7 +83,7 @@ type App struct {
 
 // New loads settings and constructs the core.
 func New(opts Options) (*App, error) {
-	a := &App{opts: opts, ring: logging.NewRing(2000)}
+	a := &App{opts: opts, ring: logging.NewRing(2000), dnsDone: make(chan struct{})}
 	path := opts.SettingsPath
 	if path == "" {
 		p, err := settings.Path()
@@ -141,7 +146,9 @@ func (a *App) Start() error {
 		a.startErr = err
 		a.mu.Unlock()
 	}
-	if !a.opts.SkipDNSDiagnostic {
+	if a.opts.SkipDNSDiagnostic {
+		close(a.dnsDone)
+	} else {
 		go a.checkDNS()
 	}
 	a.mu.Lock()
@@ -154,7 +161,8 @@ func (a *App) Start() error {
 }
 
 func (a *App) checkDNS() {
-	res := security.CheckDNSFilter(context.Background(), nil)
+	defer close(a.dnsDone)
+	res := security.CheckDNSFilter(context.Background(), a.opts.DNSLookup)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if res.OK {

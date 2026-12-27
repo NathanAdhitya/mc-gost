@@ -2,12 +2,14 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,61 +20,153 @@ import (
 )
 
 func TestSyntheticStatusFirstPing(t *testing.T) {
-	release := make(chan struct{})
-	disc := &fakeDiscovery{
-		get: func(ctx context.Context, _, _ string) (config.Config, error) {
-			select {
-			case <-release:
-				return config.Config{}, errors.New("offline")
-			case <-ctx.Done():
-				return config.Config{}, ctx.Err()
+	tests := []struct {
+		name                 string
+		protocol             int32
+		wantMultiByteVarInts bool
+	}{
+		{name: "1.20.1", protocol: 763},
+		{name: "1.21.5", protocol: 770},
+		{name: "26.4", protocol: 778},
+		{name: "max-int32", protocol: 2147483647, wantMultiByteVarInts: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			disc := &fakeDiscovery{
+				get: func(ctx context.Context, _, _ string) (config.Config, error) {
+					select {
+					case <-release:
+						return config.Config{}, errors.New("offline")
+					case <-ctx.Done():
+						return config.Config{}, ctx.Err()
+					}
+				},
 			}
-		},
-	}
-	s := startTestServer(t, Options{
-		Discovery:        disc,
-		Tunnels:          &fakeTunnels{},
-		HandshakeTimeout: time.Second,
-	})
-	conn := dialServer(t, s)
-	defer conn.Close()
-	br := bufio.NewReader(conn)
+			tun := &fakeTunnels{queue: make(chan net.Conn, 1)}
+			s := startTestServer(t, Options{
+				Discovery:        disc,
+				Tunnels:          tun,
+				HandshakeTimeout: time.Second,
+			})
+			defer close(release)
 
-	if _, err := conn.Write(append(handshakeBytes("mc.example.com", 778, 1), statusRequestBytes()...)); err != nil {
-		t.Fatal(err)
-	}
-	payload := readTestPacket(t, br)
-	if payload[0] != 0 {
-		t.Fatalf("status packet id = %d", payload[0])
-	}
-	jsonLen, n := readTestVarInt(t, payload[1:])
-	body := payload[1+n:]
-	if int(jsonLen) != len(body) {
-		t.Fatalf("json length %d != %d", jsonLen, len(body))
-	}
-	var status struct {
-		Version struct {
-			Name     string `json:"name"`
-			Protocol int32  `json:"protocol"`
-		} `json:"version"`
-		Description any `json:"description"`
-	}
-	if err := json.Unmarshal(body, &status); err != nil {
-		t.Fatal(err)
-	}
-	if status.Version.Name != "mc-gost" || status.Version.Protocol != 778 {
-		t.Fatalf("unexpected synthetic status: %+v", status)
-	}
+			conn := dialServer(t, s)
+			defer conn.Close()
+			br := bufio.NewReader(conn)
 
-	ping := []byte{0x01, 1, 2, 3, 4, 5, 6, 7, 8}
-	if err := mcproto.WriteFrame(conn, ping); err != nil {
-		t.Fatal(err)
+			preamble := append(handshakeBytes("mc.example.com", tc.protocol, 1), statusRequestBytes()...)
+			if _, err := conn.Write(preamble); err != nil {
+				t.Fatal(err)
+			}
+			payload, raw, err := mcproto.ReadFrameWithRaw(br, 8<<10)
+			if err != nil {
+				t.Fatalf("read synthetic status frame: %v", err)
+			}
+			wantRaw := append(mcproto.AppendVarInt(nil, int32(len(payload))), payload...)
+			if !bytes.Equal(raw, wantRaw) {
+				t.Fatalf("raw status frame = %x, want %x", raw, wantRaw)
+			}
+			if len(payload) == 0 || payload[0] != 0x00 {
+				t.Fatalf("synthetic status payload = %x", payload)
+			}
+
+			jsonReader := &sliceReader{b: payload[1:]}
+			jsonLen, err := mcproto.ReadVarInt(jsonReader)
+			if err != nil {
+				t.Fatalf("read status JSON length: %v", err)
+			}
+			jsonHeaderBytes := jsonReader.i
+			body := payload[1+jsonHeaderBytes:]
+			if jsonLen <= 0 || int(jsonLen) != len(body) {
+				t.Fatalf("json length %d != body length %d (payload %x)", jsonLen, len(body), payload)
+			}
+			if len(body) > 4<<10 {
+				t.Fatalf("synthetic status JSON is %d bytes, want <= %d", len(body), 4<<10)
+			}
+			if tc.wantMultiByteVarInts {
+				if jsonHeaderBytes < 2 {
+					t.Errorf("JSON length VarInt used %d byte(s), want at least 2", jsonHeaderBytes)
+				}
+				if framePrefixBytes := len(raw) - len(payload); framePrefixBytes < 2 {
+					t.Errorf("frame length VarInt used %d byte(s), want at least 2", framePrefixBytes)
+				}
+			}
+
+			var status struct {
+				Version struct {
+					Name     string `json:"name"`
+					Protocol int32  `json:"protocol"`
+				} `json:"version"`
+				Players struct {
+					Max    int `json:"max"`
+					Online int `json:"online"`
+				} `json:"players"`
+				Description struct {
+					Text string `json:"text"`
+				} `json:"description"`
+			}
+			if err := json.Unmarshal(body, &status); err != nil {
+				t.Fatalf("decode synthetic status JSON: %v", err)
+			}
+			if status.Version.Name != "mc-gost" || status.Version.Protocol != tc.protocol {
+				t.Fatalf("synthetic version = %+v, want name mc-gost protocol %d", status.Version, tc.protocol)
+			}
+			if status.Players.Max != 0 || status.Players.Online != 0 {
+				t.Fatalf("synthetic players = %+v, want 0/0", status.Players)
+			}
+			if !strings.Contains(status.Description.Text, "mc-gost: connecting...") {
+				t.Fatalf("synthetic description = %q", status.Description.Text)
+			}
+
+			ping := []byte{0x01, 1, 2, 3, 4, 5, 6, 7, 8}
+			if err := mcproto.WriteFrame(conn, ping); err != nil {
+				t.Fatal(err)
+			}
+			pong := readTestPacket(t, br)
+			if !bytes.Equal(pong, ping) {
+				t.Fatalf("pong = %x, want %x", pong, ping)
+			}
+			expectClosed(t, conn)
+
+			if got := tun.dials.Load(); got != 0 {
+				t.Fatalf("tunnel dials = %d, want 0", got)
+			}
+			select {
+			case up := <-tun.queue:
+				up.Close()
+				t.Fatal("synthetic status forwarded to a tunnel")
+			default:
+			}
+		})
 	}
-	pong := readTestPacket(t, br)
-	if string(pong) != string(ping) {
-		t.Fatalf("pong = %x, want %x", pong, ping)
+}
+
+func TestLoginAndTransferNeverSynthetic(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state int32
+	}{
+		{name: "login", state: 2},
+		{name: "transfer", state: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tun := &fakeTunnels{queue: make(chan net.Conn, 1)}
+			s := startTestServer(t, Options{
+				Discovery: &fakeDiscovery{err: errors.New("no config")},
+				Tunnels:   tun,
+			})
+			conn := dialServer(t, s)
+			defer conn.Close()
+			if _, err := conn.Write(handshakeBytes("mc.example.com", 778, tc.state)); err != nil {
+				t.Fatal(err)
+			}
+			expectClosed(t, conn)
+			if got := tun.dials.Load(); got != 0 {
+				t.Fatalf("tunnel dials = %d, want 0", got)
+			}
+		})
 	}
-	close(release)
 }
 
 func TestForwardsHandshakeAndReadAheadExactly(t *testing.T) {
@@ -125,21 +219,6 @@ func TestForwardsHandshakeAndReadAheadExactly(t *testing.T) {
 	}
 	if string(resp) != "response" {
 		t.Fatalf("client got %q", resp)
-	}
-}
-
-func TestLoginNeverSynthetic(t *testing.T) {
-	disc := &fakeDiscovery{err: errors.New("no config")}
-	s := startTestServer(t, Options{Discovery: disc, Tunnels: &fakeTunnels{}})
-	conn := dialServer(t, s)
-	defer conn.Close()
-	if _, err := conn.Write(handshakeBytes("mc.example.com", 763, 2)); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 1)
-	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-	if _, err := conn.Read(buf); err == nil {
-		t.Fatal("login connection received a synthetic response")
 	}
 }
 
@@ -253,21 +332,36 @@ func TestDomainLimitBookkeeping(t *testing.T) {
 
 func TestAbortedConnectionsDoNotLeak(t *testing.T) {
 	s := startTestServer(t, Options{Discovery: &fakeDiscovery{}, Tunnels: &fakeTunnels{}, HandshakeTimeout: 100 * time.Millisecond})
-	time.Sleep(50 * time.Millisecond)
+	addr := s.Snapshot().Listening
+
+	// Warm up the accept loop and finish one aborted handler before sampling.
+	warm, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = warm.Write([]byte{0x01, 0xff})
+	_ = warm.Close()
+	waitFor(t, func() bool {
+		st := s.Stats()
+		return st.Total == 1 && st.Active == 0
+	})
+	s.tracker.waitHandlers()
 	before := runtime.NumGoroutine()
+
 	for i := 0; i < 50; i++ {
-		c, err := net.DialTimeout("tcp", s.Snapshot().Listening, time.Second)
+		c, err := net.DialTimeout("tcp", addr, time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, _ = c.Write([]byte{0x01, 0xff})
 		_ = c.Close()
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for runtime.NumGoroutine() > before+5 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := runtime.NumGoroutine(); got > before+5 {
+	waitFor(t, func() bool {
+		st := s.Stats()
+		return st.Total == 51 && st.Active == 0
+	})
+	s.tracker.waitHandlers()
+	if got := waitForGoroutineLimit(before+5, 2*time.Second); got > before+5 {
 		t.Fatalf("goroutines grew from %d to %d", before, got)
 	}
 }
@@ -367,19 +461,10 @@ func startTestServer(t *testing.T, opts Options) *Server {
 		t.Fatalf("start: %v", err)
 	}
 	t.Cleanup(func() { s.Close() })
-	waitListening(t, s)
-	return s
-}
-
-func waitListening(t *testing.T, s *Server) {
-	t.Helper()
-	for i := 0; i < 100; i++ {
-		if s.Snapshot().Listening != "" {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if s.Snapshot().Listening == "" {
+		t.Fatal("listener did not bind")
 	}
-	t.Fatal("listener did not bind")
+	return s
 }
 
 func dialServer(t *testing.T, s *Server) net.Conn {

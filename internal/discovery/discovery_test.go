@@ -738,6 +738,12 @@ func TestSingleflightCollapsesConcurrentGets(t *testing.T) {
 	d := New(testOptions(r, env))
 
 	const callers = 10
+	joined := make(chan int, callers)
+	d.onFlightWait = func(host string, waiters int) {
+		if host == "play.example.com" {
+			joined <- waiters
+		}
+	}
 	cfgs := make([]config.Config, callers)
 	errs := make([]error, callers)
 	var wg sync.WaitGroup
@@ -756,8 +762,20 @@ func TestSingleflightCollapsesConcurrentGets(t *testing.T) {
 			cfgs[i], errs[i] = d.Get(context.Background(), "play.example.com", "")
 		}(i)
 	}
-	// Let the remaining callers join the in-flight fetch.
-	time.Sleep(50 * time.Millisecond)
+	// Wait deterministically until every caller has joined the in-flight
+	// fetch before releasing it.
+	deadline := time.After(2 * time.Second)
+joinedLoop:
+	for {
+		select {
+		case n := <-joined:
+			if n == callers {
+				break joinedLoop
+			}
+		case <-deadline:
+			t.Fatalf("only joined waiters observed; want %d", callers)
+		}
+	}
 	close(release)
 	wg.Wait()
 
@@ -1032,14 +1050,82 @@ func TestUnexpectedDialAddress(t *testing.T) {
 }
 
 func TestTokenBucketRate(t *testing.T) {
-	b := newTokenBucket(1)
-	if err := b.wait(context.Background()); err != nil {
-		t.Fatalf("first wait: %v", err)
+	clock := newFakeClock()
+	b := newTokenBucket(1, clock.Now)
+	var sleeps []time.Duration
+	b.sleep = func(_ context.Context, d time.Duration) error {
+		sleeps = append(sleeps, d)
+		clock.Advance(d)
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
-	defer cancel()
-	if err := b.wait(ctx); err == nil {
-		t.Fatal("expected context deadline while the bucket is empty")
+	if err := b.wait(context.Background()); err != nil {
+		t.Fatalf("seeded token wait: %v", err)
+	}
+	if len(sleeps) != 0 {
+		t.Fatalf("seeded token slept for %v", sleeps)
+	}
+	if err := b.wait(context.Background()); err != nil {
+		t.Fatalf("refill wait: %v", err)
+	}
+	if len(sleeps) != 1 || sleeps[0] != time.Second {
+		t.Fatalf("refill sleeps = %v, want [1s]", sleeps)
+	}
+
+	emptyClock := newFakeClock()
+	empty := newTokenBucket(1, emptyClock.Now)
+	if err := empty.wait(context.Background()); err != nil {
+		t.Fatalf("initial wait: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	empty.sleep = func(ctx context.Context, _ time.Duration) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	done := make(chan error, 1)
+	go func() { done <- empty.wait(ctx) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("rate limiter did not enter wait")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("wait error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rate limiter did not observe cancellation")
+	}
+}
+
+func TestDiscovererRateLimitUsesInjectedClock(t *testing.T) {
+	clock := newFakeClock()
+	r := newFakeResolver()
+	d := New(Options{
+		Resolver:      r,
+		RatePerSecond: 1,
+		Now:           clock.Now,
+	})
+	var sleeps []time.Duration
+	d.limiter.sleep = func(_ context.Context, dur time.Duration) error {
+		sleeps = append(sleeps, dur)
+		clock.Advance(dur)
+		return nil
+	}
+	if _, err := d.Get(context.Background(), "a.example.com", ""); err == nil {
+		t.Fatal("expected missing TXT error for a.example.com")
+	}
+	if _, err := d.Get(context.Background(), "b.example.com", ""); err == nil {
+		t.Fatal("expected missing TXT error for b.example.com")
+	}
+	if len(sleeps) != 1 || sleeps[0] != time.Second {
+		t.Fatalf("rate limit sleeps = %v, want [1s]", sleeps)
+	}
+	if got := r.callCount("a.example.com") + r.callCount("b.example.com"); got != 2 {
+		t.Fatalf("TXT lookups = %d, want 2", got)
 	}
 }
 

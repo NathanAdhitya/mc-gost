@@ -71,7 +71,7 @@ type Options struct {
 	MaxEntries int
 	// RatePerSecond is the global DNS lookup rate. Zero means 10.
 	RatePerSecond float64
-	// Now is the cache clock. nil means time.Now.
+	// Now is the cache and rate-limiter clock. nil means time.Now.
 	Now func() time.Time
 	// Policy may enable GUI developer mode. nil enforces all URL and public-IP
 	// protections.
@@ -90,6 +90,10 @@ type Discoverer struct {
 	now         func() time.Time
 	policy      *security.Policy
 	limiter     *tokenBucket
+
+	// onFlightWait is an unexported test hook invoked after a caller joins or
+	// creates a singleflight fetch, with the current waiter count.
+	onFlightWait func(host string, waiters int)
 
 	mu         sync.Mutex
 	overrides  config.Overrides
@@ -118,6 +122,7 @@ type flight struct {
 	generation uint64
 	cfg        config.Config
 	err        error
+	waiters    int
 }
 
 // New returns a Discoverer. Options are copied, so later mutation of Options
@@ -159,7 +164,7 @@ func New(opts Options) *Discoverer {
 	if !(rate > 0) {
 		rate = defaultRatePerSec
 	}
-	d.limiter = newTokenBucket(rate)
+	d.limiter = newTokenBucket(rate, d.now)
 	return d
 }
 
@@ -206,11 +211,26 @@ func (d *Discoverer) Get(ctx context.Context, host, fallback string) (config.Con
 	}
 	call := d.flights[name]
 	if call == nil {
-		call = &flight{done: make(chan struct{}), generation: d.generation}
+		call = &flight{done: make(chan struct{}), generation: d.generation, waiters: 1}
 		d.flights[name] = call
 		go d.runFetch(name, fb, call)
+	} else {
+		call.waiters++
 	}
+	waiters := call.waiters
+	onWait := d.onFlightWait
 	d.mu.Unlock()
+
+	if onWait != nil {
+		onWait(name, waiters)
+	}
+	defer func() {
+		d.mu.Lock()
+		if call.waiters > 0 {
+			call.waiters--
+		}
+		d.mu.Unlock()
+	}()
 
 	select {
 	case <-call.done:
@@ -506,18 +526,37 @@ type tokenBucket struct {
 	last   time.Time
 	rate   float64
 	burst  float64
+
+	now   func() time.Time
+	sleep func(context.Context, time.Duration) error
 }
 
-func newTokenBucket(rate float64) *tokenBucket {
+func newTokenBucket(rate float64, now func() time.Time) *tokenBucket {
+	if now == nil {
+		now = time.Now
+	}
 	burst := tokenBucketBurst
 	if rate < burst {
 		burst = rate
 	}
 	return &tokenBucket{
 		tokens: burst,
-		last:   time.Now(),
+		last:   now(),
 		rate:   rate,
 		burst:  burst,
+		now:    now,
+		sleep:  sleepContext,
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -527,7 +566,7 @@ func (b *tokenBucket) wait(ctx context.Context) error {
 			return err
 		}
 		b.mu.Lock()
-		now := time.Now()
+		now := b.now()
 		if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
 			b.tokens += elapsed * b.rate
 			if b.tokens > b.burst {
@@ -545,12 +584,8 @@ func (b *tokenBucket) wait(ctx context.Context) error {
 		if need < time.Millisecond {
 			need = time.Millisecond
 		}
-		timer := time.NewTimer(need)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if err := b.sleep(ctx, need); err != nil {
+			return err
 		}
 	}
 }

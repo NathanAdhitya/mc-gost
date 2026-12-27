@@ -330,6 +330,11 @@ func TestCheckDNSFilter(t *testing.T) {
 		"127-0-0-1.sslip.io",
 		"localhost.direct",
 	}
+	var otherProbes sync.WaitGroup
+	// Only the single "partial failures aggregate in probe order" case uses
+	// this WaitGroup: its lvh.me probe blocks once while the other four probes
+	// each call Done exactly once, balancing Add(len(probeNames)-1).
+	otherProbes.Add(len(probeNames) - 1)
 	tests := []struct {
 		name       string
 		answer     func(host string) ([]netip.Addr, error)
@@ -387,10 +392,14 @@ func TestCheckDNSFilter(t *testing.T) {
 		{
 			name: "partial failures aggregate in probe order",
 			answer: func(host string) ([]netip.Addr, error) {
-				switch host {
-				case "lvh.me":
-					time.Sleep(20 * time.Millisecond)
+				if host == "lvh.me" {
+					// Let every other probe finish first so completion order
+					// differs from probe order without a wall-clock sleep.
+					otherProbes.Wait()
 					return nil, errors.New("blocked")
+				}
+				otherProbes.Done()
+				switch host {
 				case "127.0.0.1.nip.io":
 					return []netip.Addr{rewritten}, nil
 				case "localhost.direct":

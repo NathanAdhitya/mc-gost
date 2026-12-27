@@ -67,6 +67,12 @@ type harnessOpts struct {
 	// upstreamTarget overrides the fixture forward target. The default is the
 	// mock Minecraft upstream.
 	upstreamTarget string
+	// fixtureKeepAliveSeconds overrides the fixture listener's smux keepalive
+	// interval so tests can attribute client keepalive traffic.
+	fixtureKeepAliveSeconds int
+	// trackClientPacketWrites records outbound UDP writes on the client's
+	// base socket for keepalive assertions.
+	trackClientPacketWrites bool
 
 	dialTimeout   time.Duration
 	streamTimeout time.Duration
@@ -96,6 +102,8 @@ type harness struct {
 	dialStart   sync.Once
 	dialRelease chan struct{}
 	dialOnce    sync.Once
+
+	packetStats *packetStats
 }
 
 func newHarness(t *testing.T, opts harnessOpts) *harness {
@@ -125,6 +133,9 @@ func newHarness(t *testing.T, opts harnessOpts) *harness {
 		dialStarted: make(chan struct{}),
 		dialRelease: make(chan struct{}),
 	}
+	if opts.trackClientPacketWrites {
+		h.packetStats = &packetStats{writesCh: make(chan struct{}, 1)}
+	}
 	h.log = logging.New(h.ring, nil)
 
 	h.upstream = startMockUpstream(t)
@@ -137,7 +148,9 @@ func newHarness(t *testing.T, opts harnessOpts) *harness {
 	fixtureCfg := baseConfig()
 	fixtureCfg.Key = opts.fixtureKey
 	var err error
-	h.gost, err = gostserver.Start(fixtureCfg, upstreamTarget)
+	h.gost, err = gostserver.StartWithOptions(fixtureCfg, upstreamTarget, gostserver.Options{
+		KeepAliveSeconds: opts.fixtureKeepAliveSeconds,
+	})
 	if err != nil {
 		t.Fatalf("start GOST fixture: %v", err)
 	}
@@ -194,7 +207,11 @@ func newHarness(t *testing.T, opts harnessOpts) *harness {
 			if err != nil {
 				return nil, err
 			}
-			return security.WrapUDP(conn), nil
+			base := security.WrapUDP(conn)
+			if h.packetStats != nil {
+				return &countingPacketConn{PacketConn: base, stats: h.packetStats}, nil
+			}
+			return base, nil
 		},
 	})
 	t.Cleanup(h.closeManager)
@@ -263,6 +280,54 @@ func (h *harness) releaseBlockedDial() {
 	h.dialOnce.Do(func() { close(h.dialRelease) })
 }
 
+type packetStats struct {
+	writes   atomic.Int64
+	writesCh chan struct{}
+}
+
+func (s *packetStats) recordWrite() {
+	s.writes.Add(1)
+	select {
+	case s.writesCh <- struct{}{}:
+	default:
+	}
+}
+
+type countingPacketConn struct {
+	security.PacketConn
+	stats *packetStats
+}
+
+func (c *countingPacketConn) Write(p []byte) (int, error) {
+	n, err := c.PacketConn.Write(p)
+	if n > 0 {
+		c.stats.recordWrite()
+	}
+	return n, err
+}
+
+func (c *countingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.PacketConn.WriteTo(p, addr)
+	if n > 0 {
+		c.stats.recordWrite()
+	}
+	return n, err
+}
+
+func (c *countingPacketConn) SetReadBuffer(n int) error {
+	if sc, ok := c.PacketConn.(interface{ SetReadBuffer(int) error }); ok {
+		return sc.SetReadBuffer(n)
+	}
+	return nil
+}
+
+func (c *countingPacketConn) SetWriteBuffer(n int) error {
+	if sc, ok := c.PacketConn.(interface{ SetWriteBuffer(int) error }); ok {
+		return sc.SetWriteBuffer(n)
+	}
+	return nil
+}
+
 // newConfigDial maps config.example.com:443 to the local TLS test server. The
 // production dialer's public-IP filter is covered by unit tests.
 func (h *harness) newConfigDial(target string) func(context.Context, string, string) (net.Conn, error) {
@@ -284,22 +349,6 @@ func (h *harness) newConfigDial(target string) func(context.Context, string, str
 	}
 }
 
-func (h *harness) waitLog(t *testing.T, timeout time.Duration, substrs ...string) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		for _, e := range h.ring.Entries() {
-			for _, substr := range substrs {
-				if strings.Contains(e.Message, substr) {
-					return
-				}
-			}
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for log %q", substrs)
-}
-
 func (h *harness) warmDiscovery(ctx context.Context) config.Config {
 	h.t.Helper()
 	cfg, err := h.disc.Get(ctx, gameHost, "")
@@ -314,15 +363,11 @@ func (h *harness) warmDiscovery(ctx context.Context) config.Config {
 
 func (h *harness) proxyAddr() string {
 	h.t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if addr := h.proxy.Snapshot().Listening; addr != "" {
-			return addr
-		}
-		time.Sleep(2 * time.Millisecond)
+	addr := h.proxy.Snapshot().Listening
+	if addr == "" {
+		h.t.Fatal("proxy did not bind")
 	}
-	h.t.Fatal("proxy did not bind")
-	return ""
+	return addr
 }
 
 func (h *harness) dialProxy() net.Conn {

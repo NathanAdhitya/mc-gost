@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"strings"
@@ -164,12 +163,12 @@ func TestForgeMarkerPreserved(t *testing.T) {
 	}
 }
 
-// TestWrongKCPKey configures a key that the fixture does not use. No data may
-// flow and no upstream connection may be made. GOST's forward protocol has no
-// positive acknowledgement, and the smux keepalive is 10s/30s, so the
-// connection is closed by an explicit tunnel-manager shutdown in the current
-// implementation; early closure is also accepted. The test is bounded and
-// records the real behaviour.
+// TestWrongKCPKey configures a key that the fixture does not use. The KCP
+// listener rejects the client's encrypted datagrams at the CRC32 check, which
+// is visible through kcp-go's process-global InCsumErrors counter. Waiting for
+// that counter deterministically proves the handshake left the client through
+// the wrong-key tunnel and was rejected, with no data and no upstream
+// connection. It does not rely on the tunnel manager being closed.
 func TestWrongKCPKey(t *testing.T) {
 	h := newHarness(t, harnessOpts{
 		fixtureKey:    "fixture-key-aaaaaaaaaaaa",
@@ -183,49 +182,102 @@ func TestWrongKCPKey(t *testing.T) {
 		t.Fatalf("served config key does not match the wrong-key test config")
 	}
 
+	baseCsum := h.manager.Stats().KCP.InCsumErrors
+	conn := h.dialProxy()
+	defer conn.Close()
+	handshake := handshakeBytes(gameHost, 763, 2)
+	writeAll(t, conn, handshake)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if got := h.upstream.accepts.Load(); got != 0 {
+			t.Fatalf("wrong-key login reached the upstream (accepts=%d)", got)
+		}
+		if h.manager.Stats().KCP.InCsumErrors > baseCsum {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fixture did not reject wrong-key packets: InCsumErrors=%d baseline=%d", h.manager.Stats().KCP.InCsumErrors, baseCsum)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	st := h.manager.Stats()
+	if st.Healthy != 1 || st.ActiveStreams != 1 || st.UpBytes != uint64(len(handshake)) {
+		t.Fatalf("wrong-key tunnel stats = %+v, want one healthy stream with %d replayed bytes", st, len(handshake))
+	}
+	if st.DownBytes != 0 {
+		t.Fatalf("wrong-key tunnel delivered %d bytes to the client", st.DownBytes)
+	}
+	if got := h.upstream.accepts.Load(); got != 0 {
+		t.Fatalf("wrong-key login reached the upstream (accepts=%d)", got)
+	}
+	select {
+	case uc := <-h.upstream.conns:
+		_ = uc.Close()
+		t.Fatal("wrong-key login produced an upstream connection")
+	default:
+	}
+}
+
+// TestKCPKeepAliveActive exercises the production client metadata keepalive
+// path (cfg.Metadata() with keepalive=10s) end to end through KCP. The fixture
+// listener's keepalive is raised to 30s for this test so its own NOP frames
+// cannot account for client-side outbound writes within the observation window.
+func TestKCPKeepAliveActive(t *testing.T) {
+	h := newHarness(t, harnessOpts{
+		fixtureKeepAliveSeconds: 30,
+		trackClientPacketWrites: true,
+	})
+	h.warmDiscovery(context.Background())
+
 	conn := h.dialProxy()
 	defer conn.Close()
 	br := bufio.NewReader(conn)
+	preamble := append(handshakeBytes(gameHost, 778, 1), statusRequestBytes()...)
+	writeAll(t, conn, preamble)
 
-	writeAll(t, conn, handshakeBytes(gameHost, 763, 2))
-	h.waitLog(t, 2*time.Second, "new KCP generation", "tainted")
-
-	// Discovery is cached, so the proxy reaches the tunnel immediately. The
-	// upstream must never be dialed and no synthetic login response may appear.
-	h.upstream.expectNoConn(t, 500*time.Millisecond)
-	_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	var one [1]byte
-	n, readErr := br.Read(one[:])
-	if n != 0 || readErr == nil {
-		t.Fatalf("wrong-key login produced data (n=%d, err=%v)", n, readErr)
-	}
-	if !isTimeout(readErr) {
-		// A future keepalive/handshake change may close the connection
-		// sooner. Early closure is acceptable as long as no data flowed.
-		h.upstream.expectNoConn(t, 100*time.Millisecond)
-		return
+	uc := h.upstream.next(t, 5*time.Second)
+	h.assertProxyHeader(t, uc)
+	uc.readExact(t, preamble)
+	uc.writeAll(t, statusResponseBytes(testStatusJSON))
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got := readFrame(t, br)
+	if len(got) == 0 || got[0] != 0x00 || !strings.Contains(string(got), "e2e-upstream") {
+		t.Fatalf("status payload = %q", got)
 	}
 
-	// GOST's forward protocol has no positive acknowledgement and the smux
-	// keepalive defaults are 10s/30s, so in the current implementation the
-	// blocked stream is unwound by closing the tunnel manager. That must
-	// close the Minecraft connection promptly.
+	// Drain initial traffic notifications and wait for a client-side UDP write
+	// after the session has been idle. The first production keepalive tick is
+	// 10s; allowing 4-15s excludes trailing ACKs while staying bounded.
+drain:
+	for {
+		select {
+		case <-h.packetStats.writesCh:
+		default:
+			break drain
+		}
+	}
 	start := time.Now()
-	h.manager.Close()
-	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	n, err := br.Read(one[:])
-	if n != 0 || err == nil {
-		t.Fatalf("wrong-key connection stayed open after tunnel shutdown (n=%d, err=%v)", n, err)
+	const (
+		minIdle = 4 * time.Second
+		timeout = 15 * time.Second
+	)
+	idleTimer := time.NewTimer(timeout)
+	defer idleTimer.Stop()
+	for {
+		select {
+		case <-h.packetStats.writesCh:
+			if time.Since(start) >= minIdle {
+				if st := h.manager.Stats(); st.Healthy != 1 || st.ActiveStreams != 1 {
+					t.Fatalf("tunnel no longer healthy during keepalive observation: %+v", st)
+				}
+				return
+			}
+		case <-idleTimer.C:
+			t.Fatalf("no client KCP keepalive packet observed within %s; writes=%d", timeout, h.packetStats.writes.Load())
+		}
 	}
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("wrong-key connection took %v to close", elapsed)
-	}
-	h.upstream.expectNoConn(t, 100*time.Millisecond)
-}
-
-func isTimeout(err error) bool {
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // TestUpstreamDown starts with a live fixture, warms the config cache, then
@@ -407,9 +459,15 @@ func TestColdStatusSynthetic(t *testing.T) {
 	if len(payload) < 2 || payload[0] != 0x00 {
 		t.Fatalf("synthetic status payload = %x", payload)
 	}
-	n, _ := readVarInt(bytesReaderFrom(payload[1:]))
-	if n <= 0 || n > len(payload)-2 {
-		t.Fatalf("synthetic status JSON length %d out of range", n)
+	jsonReader := bytesReaderFrom(payload[1:])
+	n, err := readVarInt(jsonReader)
+	if err != nil {
+		t.Fatalf("read synthetic status JSON length: %v", err)
+	}
+	headerBytes := len(payload[1:]) - len(jsonReader.b)
+	body := payload[1+headerBytes:]
+	if n <= 0 || n > 4<<10 || n != len(body) {
+		t.Fatalf("synthetic status JSON length %d does not match bounded body length %d", n, len(body))
 	}
 	var status struct {
 		Version struct {
@@ -424,7 +482,7 @@ func TestColdStatusSynthetic(t *testing.T) {
 			Text string `json:"text"`
 		} `json:"description"`
 	}
-	if err := json.Unmarshal(payload[2:2+n], &status); err != nil {
+	if err := json.Unmarshal(body, &status); err != nil {
 		t.Fatalf("decode synthetic status: %v", err)
 	}
 	if status.Version.Name != "mc-gost" || status.Version.Protocol != 778 {

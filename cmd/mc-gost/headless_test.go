@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -42,6 +43,12 @@ func (w *lockedBuffer) String() string {
 	return w.b.String()
 }
 
+func (w *lockedBuffer) Reset() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.b.Reset()
+}
+
 func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -54,14 +61,117 @@ func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool)
 	t.Fatalf("timed out waiting for %s", what)
 }
 
+const ephemeralPortAttempts = 10
+
 func freePort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("reserve port: %v", err)
 	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatalf("release port: %v", err)
+	}
+	return port
+}
+
+// startHeadlessRuntimeOnFreePort starts a runtime on an ephemeral port and
+// retries the release/bind race a bounded number of times before failing.
+func startHeadlessRuntimeOnFreePort(t *testing.T, stderr io.Writer, configure func(*headlessRuntime)) (*headlessRuntime, int, time.Duration) {
+	t.Helper()
+	var lastErr error
+	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+		port := freePort(t)
+		rt := newHeadlessRuntime(headlessOptions{listenPort: port}, stderr)
+		if configure != nil {
+			configure(rt)
+		}
+		started := time.Now()
+		if err := rt.start(); err != nil {
+			lastErr = err
+			rt.close()
+			continue
+		}
+		elapsed := time.Since(started)
+		t.Cleanup(rt.close)
+		return rt, port, elapsed
+	}
+	t.Fatalf("headless runtime failed to bind after %d attempts: %v", ephemeralPortAttempts, lastErr)
+	return nil, 0, 0
+}
+
+type headlessPipeRun struct {
+	port   int
+	pw     *io.PipeWriter
+	codeCh chan int
+}
+
+// startRunHeadlessPipe launches the headless process with a stdin pipe and
+// retries a bounded number of ephemeral port collisions.
+func startRunHeadlessPipe(t *testing.T, stderr *lockedBuffer, argsFor func(port int) []string) headlessPipeRun {
+	t.Helper()
+	var last string
+attempts:
+	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+		stderr.Reset()
+		port := freePort(t)
+		pr, pw := io.Pipe()
+		codeCh := make(chan int, 1)
+		go func() {
+			codeCh <- runHeadless(argsFor(port), pr, stderr)
+		}()
+		addr := "127.0.0.1:" + strconv.Itoa(port)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			select {
+			case code := <-codeCh:
+				_ = pw.Close()
+				_ = pr.Close()
+				last = "exit code " + strconv.Itoa(code) + ": " + stderr.String()
+				continue attempts
+			default:
+			}
+			conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
+			if err == nil {
+				conn.Close()
+				t.Cleanup(func() { _ = pw.Close() })
+				return headlessPipeRun{port: port, pw: pw, codeCh: codeCh}
+			}
+			if time.Now().After(deadline) {
+				_ = pw.Close()
+				code := waitHeadlessExit(t, codeCh, "after bind timeout")
+				t.Fatalf("runHeadless did not bind after attempt %d (exit %d): %s", attempt+1, code, stderr.String())
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	t.Fatalf("runHeadless failed to start after %d attempts: %s", ephemeralPortAttempts, last)
+	return headlessPipeRun{}
+}
+
+const childExitTimeout = 3 * time.Second
+
+func waitHeadlessExit(t *testing.T, codeCh <-chan int, what string) int {
+	t.Helper()
+	select {
+	case code := <-codeCh:
+		return code
+	case <-time.After(childExitTimeout):
+		t.Fatalf("%s: runHeadless did not exit within %s", what, childExitTimeout)
+		return 0
+	}
+}
+
+func waitHelperExit(t *testing.T, done <-chan error, what string) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(childExitTimeout):
+		t.Fatalf("%s: helper process did not exit within %s", what, childExitTimeout)
+		return nil
+	}
 }
 
 func TestParseHeadlessArgsDefaults(t *testing.T) {
@@ -142,16 +252,15 @@ func TestParseHeadlessArgsRejectsInvalid(t *testing.T) {
 }
 
 func TestHeadlessRuntimeLogsStatsEveryInterval(t *testing.T) {
-	port := freePort(t)
 	var stderr lockedBuffer
-	rt := newHeadlessRuntime(headlessOptions{listenPort: port}, &stderr)
-	if rt.statsInterval != 60*time.Second {
-		t.Fatalf("default stats interval = %s, want 60s", rt.statsInterval)
-	}
-	rt.dnsCheck = func(context.Context) security.DNSResult { return security.DNSResult{OK: true} }
-	rt.statsInterval = 20 * time.Millisecond
-	if err := rt.start(); err != nil {
-		t.Fatalf("start: %v", err)
+	var defaultInterval time.Duration
+	rt, _, _ := startHeadlessRuntimeOnFreePort(t, &stderr, func(rt *headlessRuntime) {
+		defaultInterval = rt.statsInterval
+		rt.dnsCheck = func(context.Context) security.DNSResult { return security.DNSResult{OK: true} }
+		rt.statsInterval = 20 * time.Millisecond
+	})
+	if defaultInterval != 60*time.Second {
+		t.Fatalf("default stats interval = %s, want 60s", defaultInterval)
 	}
 	waitFor(t, "periodic stats", 2*time.Second, func() bool {
 		return strings.Count(stderr.String(), "stats: proxy ") >= 2
@@ -164,7 +273,9 @@ func TestHeadlessRuntimeLogsStatsEveryInterval(t *testing.T) {
 	}
 	rt.close()
 	count := strings.Count(stderr.String(), "stats: proxy ")
-	time.Sleep(3 * rt.statsInterval)
+	// close cancels the loop and joins statsWG; wait one interval to verify no
+	// late stats line appears.
+	time.Sleep(rt.statsInterval)
 	if got := strings.Count(stderr.String(), "stats: proxy "); got != count {
 		t.Errorf("stats kept logging after close: before=%d after=%d", count, got)
 	}
@@ -230,20 +341,26 @@ func TestFormatHeadlessStatsIncludesAllCounters(t *testing.T) {
 }
 
 func TestHeadlessInvalidFlagsFailBeforeBinding(t *testing.T) {
-	port := freePort(t)
 	var stderr lockedBuffer
-	code := runHeadless([]string{"--listen-port", strconv.Itoa(port), "--overrides", `{"bad":1}`}, strings.NewReader(""), &stderr)
-	if code == 0 {
-		t.Fatalf("invalid flags exit code = 0, stderr=%s", stderr.String())
+	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+		stderr.Reset()
+		port := freePort(t)
+		code := runHeadless([]string{"--listen-port", strconv.Itoa(port), "--overrides", `{"bad":1}`}, strings.NewReader(""), &stderr)
+		if code == 0 {
+			t.Fatalf("invalid flags exit code = 0, stderr=%s", stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "overrides") {
+			t.Fatalf("stderr missing error: %s", stderr.String())
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
+		if err == nil {
+			ln.Close()
+			return
+		}
+		if attempt == ephemeralPortAttempts-1 {
+			t.Fatalf("invalid flags bound the listener after %d attempts: %v", ephemeralPortAttempts, err)
+		}
 	}
-	if !strings.Contains(stderr.String(), "overrides") {
-		t.Errorf("stderr missing error: %s", stderr.String())
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
-	if err != nil {
-		t.Fatalf("invalid flags bound the listener: %v", err)
-	}
-	ln.Close()
 }
 
 func TestHeadlessPortConflictExitsNonzero(t *testing.T) {
@@ -267,24 +384,22 @@ func TestHeadlessPortConflictExitsNonzero(t *testing.T) {
 }
 
 func TestHeadlessRuntimeStartsWithoutBlockingOnDNSWarning(t *testing.T) {
-	port := freePort(t)
 	var stderr lockedBuffer
-	rt := newHeadlessRuntime(headlessOptions{listenPort: port}, &stderr)
 	gate := make(chan struct{})
-	rt.dnsCheck = func(ctx context.Context) security.DNSResult {
-		select {
-		case <-gate:
-			return security.DNSResult{OK: false, Detail: "lookup blocked by resolver"}
-		case <-ctx.Done():
-			return security.DNSResult{OK: true}
+	var gateOnce sync.Once
+	closeGate := func() { gateOnce.Do(func() { close(gate) }) }
+	t.Cleanup(closeGate)
+	rt, port, elapsed := startHeadlessRuntimeOnFreePort(t, &stderr, func(rt *headlessRuntime) {
+		rt.dnsCheck = func(ctx context.Context) security.DNSResult {
+			select {
+			case <-gate:
+				return security.DNSResult{OK: false, Detail: "lookup blocked by resolver"}
+			case <-ctx.Done():
+				return security.DNSResult{OK: true}
+			}
 		}
-	}
-
-	started := time.Now()
-	if err := rt.start(); err != nil {
-		t.Fatalf("start: %v", err)
-	}
-	if elapsed := time.Since(started); elapsed > time.Second {
+	})
+	if elapsed > time.Second {
 		t.Fatalf("start blocked on DNS diagnostic for %s", elapsed)
 	}
 	addr := "127.0.0.1:" + strconv.Itoa(port)
@@ -304,7 +419,7 @@ func TestHeadlessRuntimeStartsWithoutBlockingOnDNSWarning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial active connection: %v", err)
 	}
-	close(gate)
+	closeGate()
 	waitFor(t, "DNS warning", 2*time.Second, func() bool {
 		out := stderr.String()
 		return strings.Contains(out, "DNS filter diagnostic") &&
@@ -406,45 +521,38 @@ func TestWatchStdinContextCancellationDoesNotWaitForRead(t *testing.T) {
 }
 
 func TestRunHeadlessStdinEOFExitsZeroAndReleasesListener(t *testing.T) {
-	port := freePort(t)
-	pr, pw := io.Pipe()
 	var stderr lockedBuffer
-	codeCh := make(chan int, 1)
-	go func() {
-		codeCh <- runHeadless([]string{
+	run := startRunHeadlessPipe(t, &stderr, func(port int) []string {
+		return []string{
 			"--listen-port", strconv.Itoa(port),
 			"--overrides", `{"mtu":1400,"acknodelay":false}`,
 			"--watch-stdin",
-		}, pr, &stderr)
-	}()
-	addr := "127.0.0.1:" + strconv.Itoa(port)
-	var conn net.Conn
-	waitFor(t, "headless listener", 3*time.Second, func() bool {
-		var err error
-		conn, err = net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		return err == nil
+		}
 	})
+	addr := "127.0.0.1:" + strconv.Itoa(run.port)
 	waitFor(t, "listening log", 2*time.Second, func() bool {
 		return strings.Contains(stderr.String(), "listening on")
 	})
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial headless listener: %v", err)
+	}
 
-	pw.Close()
+	_ = run.pw.Close()
 	select {
-	case code := <-codeCh:
+	case code := <-run.codeCh:
 		if code != 0 {
 			t.Fatalf("stdin EOF exit code = %d, stderr=%s", code, stderr.String())
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("runHeadless did not stop on stdin EOF")
 	}
-	if conn != nil {
-		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-		var buf [1]byte
-		if _, err := conn.Read(buf[:]); err == nil {
-			t.Error("active connection remained open after shutdown")
-		}
-		conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	var buf [1]byte
+	if _, err := conn.Read(buf[:]); err == nil {
+		t.Error("active connection remained open after shutdown")
 	}
+	conn.Close()
 	if ln, err := net.Listen("tcp", addr); err != nil {
 		t.Errorf("listener was not released after stdin EOF: %v", err)
 	} else {
@@ -453,17 +561,21 @@ func TestRunHeadlessStdinEOFExitsZeroAndReleasesListener(t *testing.T) {
 }
 
 func TestRunHeadlessAlreadyClosedStdinExitsZero(t *testing.T) {
-	port := freePort(t)
 	var stderr lockedBuffer
-	code := runHeadless([]string{
-		"--listen-port", strconv.Itoa(port),
-		"--watch-stdin",
-	}, strings.NewReader(""), &stderr)
-	if code != 0 {
-		t.Fatalf("already-closed stdin exit code = %d, stderr=%s", code, stderr.String())
-	}
-	if !strings.Contains(stderr.String(), "listening on") {
-		t.Errorf("expected listener startup log, got: %s", stderr.String())
+	var port, code int
+	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+		stderr.Reset()
+		port = freePort(t)
+		code = runHeadless([]string{
+			"--listen-port", strconv.Itoa(port),
+			"--watch-stdin",
+		}, strings.NewReader(""), &stderr)
+		if code == 0 && strings.Contains(stderr.String(), "listening on") {
+			break
+		}
+		if attempt == ephemeralPortAttempts-1 {
+			t.Fatalf("already-closed stdin failed after %d attempts: exit code = %d, stderr=%s", ephemeralPortAttempts, code, stderr.String())
+		}
 	}
 	if ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port)); err != nil {
 		t.Errorf("listener was not released: %v", err)
@@ -476,7 +588,30 @@ func TestRunHeadlessSIGTERMExitsZeroAndReleasesListener(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("SIGTERM is not supported on Windows")
 	}
-	port := freePort(t)
+	var lastErr error
+	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+		port := freePort(t)
+		ready, err := tryHeadlessSIGTERMHelper(t, port)
+		if !ready {
+			lastErr = err
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := "127.0.0.1:" + strconv.Itoa(port)
+		if ln, err := net.Listen("tcp", addr); err != nil {
+			t.Errorf("listener was not released after SIGTERM: %v", err)
+		} else {
+			ln.Close()
+		}
+		return
+	}
+	t.Fatalf("SIGTERM helper failed to start after %d attempts: %v", ephemeralPortAttempts, lastErr)
+}
+
+func tryHeadlessSIGTERMHelper(t *testing.T, port int) (ready bool, err error) {
+	t.Helper()
 	addr := "127.0.0.1:" + strconv.Itoa(port)
 	cmd := exec.Command(os.Args[0], "-test.run=TestHeadlessProcessHelper")
 	cmd.Env = append(os.Environ(),
@@ -493,34 +628,45 @@ func TestRunHeadlessSIGTERMExitsZeroAndReleasesListener(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start helper: %v", err)
 	}
-	waitFor(t, "helper listener", 3*time.Second, func() bool {
-		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return true
-		}
-		return false
-	})
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		_ = cmd.Process.Kill()
-		t.Fatalf("signal helper: %v", err)
-	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		select {
+		case waitErr := <-done:
+			return false, fmt.Errorf("helper exited before listening: %v; output=%s", waitErr, output.String())
+		default:
+		}
+		conn, dialErr := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if dialErr == nil {
+			conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = waitHelperExit(t, done, "after listen timeout")
+			return true, fmt.Errorf("helper did not listen: %s", output.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		_ = waitHelperExit(t, done, "after signal failure")
+		return true, fmt.Errorf("signal helper: %v", err)
+	}
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("SIGTERM exit: %v; output=%s", err, output.String())
+			return true, fmt.Errorf("SIGTERM exit: %v; output=%s", err, output.String())
 		}
 	case <-time.After(3 * time.Second):
 		_ = cmd.Process.Kill()
-		t.Fatalf("helper did not exit on SIGTERM; output=%s", output.String())
+		_ = waitHelperExit(t, done, "after SIGTERM timeout")
+		return true, fmt.Errorf("helper did not exit on SIGTERM; output=%s", output.String())
 	}
-	if ln, err := net.Listen("tcp", addr); err != nil {
-		t.Errorf("listener was not released after SIGTERM: %v", err)
-	} else {
-		ln.Close()
-	}
+	return true, nil
 }
 
 func TestHeadlessProcessHelper(t *testing.T) {
@@ -540,14 +686,21 @@ func TestRunHeadlessCreatesNoDesktopFiles(t *testing.T) {
 	t.Setenv("HOME", dir)
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("XDG_CACHE_HOME", dir)
-	port := freePort(t)
 	var stderr lockedBuffer
-	code := runHeadless([]string{
-		"--listen-port", strconv.Itoa(port),
-		"--watch-stdin",
-	}, strings.NewReader(""), &stderr)
-	if code != 0 {
-		t.Fatalf("headless exit code = %d, stderr=%s", code, stderr.String())
+	var code int
+	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+		stderr.Reset()
+		port := freePort(t)
+		code = runHeadless([]string{
+			"--listen-port", strconv.Itoa(port),
+			"--watch-stdin",
+		}, strings.NewReader(""), &stderr)
+		if code == 0 {
+			break
+		}
+		if attempt == ephemeralPortAttempts-1 {
+			t.Fatalf("headless exit code = %d after %d attempts, stderr=%s", code, ephemeralPortAttempts, stderr.String())
+		}
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {

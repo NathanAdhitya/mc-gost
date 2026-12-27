@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -679,6 +680,28 @@ func TestMetadataLayersPassedToFactoryAndKeyNotLogged(t *testing.T) {
 	}
 	if !sawGeneration {
 		t.Fatal("missing new-generation lifecycle log")
+	}
+}
+
+func TestManagerStreamAndCloseDoNotLeakGoroutines(t *testing.T) {
+	baseline := runtime.NumGoroutine()
+	r := newRig(t, Options{})
+	cfg := testConfig(t, "leak.example.com")
+
+	conn, err := r.m.Dial(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("stream Close: %v", err)
+	}
+	r.m.Close()
+
+	waitFor(t, "stream and manager goroutines to drain", func() bool {
+		return runtime.NumGoroutine() <= baseline+1
+	})
+	if got := runtime.NumGoroutine(); got > baseline+1 {
+		t.Fatalf("goroutines = %d, baseline = %d", got, baseline)
 	}
 }
 

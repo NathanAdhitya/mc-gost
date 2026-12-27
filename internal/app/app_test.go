@@ -1,16 +1,22 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"mc-gost/internal/config"
+	"mc-gost/internal/security"
 	"mc-gost/internal/settings"
 )
 
@@ -38,8 +44,10 @@ func newTestApp(t *testing.T, settingsPath, logPath string) *App {
 	return a
 }
 
-// freeLoopbackPort releases an ephemeral port for the app to bind. There is a
-// small race with other processes; callers skip when binding fails.
+const ephemeralPortAttempts = 10
+
+// freeLoopbackPort releases an ephemeral port for the app to bind. Collisions
+// between release and bind are handled by bounded retries in the helpers below.
 func freeLoopbackPort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -51,6 +59,72 @@ func freeLoopbackPort(t *testing.T) int {
 		t.Fatalf("release port: %v", err)
 	}
 	return port
+}
+
+// startTestAppOnFreePort seeds a free loopback port, starts the app, and
+// retries the release/bind race a bounded number of times before failing.
+func startTestAppOnFreePort(t *testing.T, settingsPath, logPath string, opts Options) (*App, int) {
+	t.Helper()
+	var lastErr error
+	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+		port := freeLoopbackPort(t)
+		if port == settings.DefaultListenPort {
+			continue
+		}
+		if err := (settings.Settings{ListenPort: port}).Save(settingsPath); err != nil {
+			t.Fatalf("seed settings: %v", err)
+		}
+		opts.SettingsPath = settingsPath
+		opts.LogPath = logPath
+		opts.Version = "test"
+		a, err := New(opts)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := a.Start(); err != nil {
+			a.Shutdown()
+			lastErr = err
+			continue
+		}
+		t.Cleanup(a.Shutdown)
+		return a, port
+	}
+	t.Fatalf("app start failed after %d ephemeral port attempts: %v", ephemeralPortAttempts, lastErr)
+	return nil, 0
+}
+
+// retryAppCall runs fn a bounded number of times and fails the test if every
+// attempt returns an error. It is used for calls that bind an ephemeral port.
+func retryAppCall(t *testing.T, what string, fn func() error) error {
+	t.Helper()
+	var lastErr error
+	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+		if err := fn(); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	t.Fatalf("%s failed after %d attempts: %v", what, ephemeralPortAttempts, lastErr)
+	return lastErr
+}
+
+func setListenPortWithRetry(t *testing.T, a *App, oldPort int) int {
+	t.Helper()
+	var lastErr error
+	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+		port := freeLoopbackPort(t)
+		if port == oldPort {
+			continue
+		}
+		if err := a.SetListenPort(port); err != nil {
+			lastErr = err
+			continue
+		}
+		return port
+	}
+	t.Fatalf("SetListenPort failed after %d attempts: %v", ephemeralPortAttempts, lastErr)
+	return 0
 }
 
 func TestNewDefaults(t *testing.T) {
@@ -307,6 +381,150 @@ func TestDismissDNSWarningPersists(t *testing.T) {
 	}
 }
 
+func TestStartupDNSWarningBannerAndDismissal(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	gate := make(chan struct{})
+	var gateOnce sync.Once
+	closeGate := func() { gateOnce.Do(func() { close(gate) }) }
+	t.Cleanup(closeGate)
+	lookupStarted := make(chan struct{})
+	var lookupStartedOnce sync.Once
+	lookup := func(ctx context.Context, _ string) ([]netip.Addr, error) {
+		lookupStartedOnce.Do(func() { close(lookupStarted) })
+		select {
+		case <-gate:
+			return nil, errors.New("lookup blocked by resolver")
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	a, port := startTestAppOnFreePort(t, settingsPath, logPath, Options{DNSLookup: lookup})
+	select {
+	case <-lookupStarted:
+	case <-time.After(time.Second):
+		t.Fatal("DNS diagnostic did not start its lookup")
+	}
+	st := a.Status()
+	if st.DNSWarning != "" || st.DNSWarningDismissed {
+		t.Fatalf("initial DNS warning state = %q dismissed=%v", st.DNSWarning, st.DNSWarningDismissed)
+	}
+	if st.State != "Waiting" || st.Listening == "" || st.ListenPort != port {
+		t.Fatalf("status after start = %+v, want Waiting on port %d", st, port)
+	}
+	addr := st.Listening
+	if _, gotPort, err := net.SplitHostPort(addr); err != nil || gotPort != strconv.Itoa(port) {
+		t.Fatalf("listening address %q (port %d): %v", addr, port, err)
+	}
+
+	// Assert the blocked state in a small explicit window after lookup starts,
+	// then release promptly so the test does not race the 2s diagnostic timeout.
+	select {
+	case <-a.dnsDone:
+		t.Fatal("DNS diagnostic completed while its lookup was blocked")
+	case <-time.After(20 * time.Millisecond):
+	}
+	// The lookup is still blocked, so the listener must already accept.
+	beforeWake, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial listener while DNS lookup blocked: %v", err)
+	}
+	defer beforeWake.Close()
+
+	closeGate()
+	select {
+	case <-a.dnsDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DNS diagnostic did not finish")
+	}
+	st = a.Status()
+	if st.DNSWarning != security.DNSFilterBanner {
+		t.Fatalf("DNSWarning = %q, want banner", st.DNSWarning)
+	}
+	if st.DNSWarningDismissed {
+		t.Fatal("DNS warning reported dismissed before DismissDNSWarning")
+	}
+	deadline := time.Now().Add(time.Second)
+	for a.Status().Active != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("listener did not accept connection: %+v", a.Status())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	st = a.Status()
+	if st.State != "Connecting" || st.Listening != addr || st.ListenPort != port || st.Active != 1 {
+		t.Fatalf("status changed by DNS warning: %+v", st)
+	}
+	var sawLog bool
+	for _, entry := range a.Logs(0) {
+		if !strings.Contains(entry.Message, "DNS filter diagnostic") {
+			continue
+		}
+		if strings.Contains(entry.Message, "lookup blocked by resolver") ||
+			strings.Contains(entry.Message, "deadline exceeded") {
+			sawLog = true
+			break
+		}
+	}
+	if !sawLog {
+		t.Fatalf("logs missing DNS diagnostic warning: %v", logMessages(a))
+	}
+
+	beforeDismiss := a.Status()
+	if err := a.DismissDNSWarning(); err != nil {
+		t.Fatalf("DismissDNSWarning: %v", err)
+	}
+	afterDismiss := a.Status()
+	if afterDismiss.DNSWarning != "" {
+		t.Fatalf("DNSWarning = %q after dismissal", afterDismiss.DNSWarning)
+	}
+	if !afterDismiss.DNSWarningDismissed {
+		t.Fatal("status does not report dismissal")
+	}
+	if afterDismiss.State != beforeDismiss.State ||
+		afterDismiss.Listening != beforeDismiss.Listening ||
+		afterDismiss.ListenPort != beforeDismiss.ListenPort {
+		t.Fatalf("dismissal altered listener/state: before=%+v after=%+v", beforeDismiss, afterDismiss)
+	}
+	if _, err := beforeWake.Write([]byte("still-open")); err != nil {
+		t.Fatalf("existing connection failed after dismissal: %v", err)
+	}
+	afterDismissConn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("listener stopped accepting after dismissal: %v", err)
+	}
+	afterDismissConn.Close()
+	loaded, err := settings.Load(settingsPath)
+	if err != nil {
+		t.Fatalf("Load settings: %v", err)
+	}
+	if !loaded.DNSWarningDismissed {
+		t.Fatal("dismissal was not persisted")
+	}
+}
+
+func TestStartupDNSHealthyLookupProducesNoWarning(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	loopback := netip.MustParseAddr("127.0.0.1")
+	lookup := func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{loopback}, nil
+	}
+	a, _ := startTestAppOnFreePort(t, settingsPath, logPath, Options{DNSLookup: lookup})
+	select {
+	case <-a.dnsDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DNS diagnostic did not finish")
+	}
+	if st := a.Status(); st.DNSWarning != "" || st.DNSWarningDismissed {
+		t.Fatalf("healthy DNS lookup produced warning %q dismissed=%v", st.DNSWarning, st.DNSWarningDismissed)
+	}
+	for _, entry := range a.Logs(0) {
+		if strings.Contains(entry.Message, "DNS filter diagnostic") {
+			t.Fatalf("healthy lookup logged a DNS warning: %q", entry.Message)
+		}
+	}
+}
+
 func TestLogsAndClearLogs(t *testing.T) {
 	settingsPath, logPath, _ := testPaths(t)
 	a := newTestApp(t, settingsPath, logPath)
@@ -351,27 +569,7 @@ func TestShutdownIsIdempotent(t *testing.T) {
 
 func TestStartPauseResumeRebindShutdown(t *testing.T) {
 	settingsPath, logPath, _ := testPaths(t)
-	port := freeLoopbackPort(t)
-	if port == settings.DefaultListenPort {
-		t.Skip("ephemeral port collided with the default port")
-	}
-	if err := (settings.Settings{ListenPort: port}).Save(settingsPath); err != nil {
-		t.Fatalf("seed settings: %v", err)
-	}
-
-	a, err := New(Options{
-		SettingsPath:      settingsPath,
-		LogPath:           logPath,
-		SkipDNSDiagnostic: true,
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	t.Cleanup(a.Shutdown)
-
-	if err := a.Start(); err != nil {
-		t.Skipf("released port %d was taken before Start: %v", port, err)
-	}
+	a, port := startTestAppOnFreePort(t, settingsPath, logPath, Options{SkipDNSDiagnostic: true})
 	assertWaiting := func(wantPort int) {
 		t.Helper()
 		st := a.Status()
@@ -403,15 +601,12 @@ func TestStartPauseResumeRebindShutdown(t *testing.T) {
 		t.Errorf("listening address after Pause = %q, want empty", st.Listening)
 	}
 
-	if err := a.Resume(); err != nil {
-		t.Skipf("released port %d was taken before Resume: %v", port, err)
+	if err := retryAppCall(t, "Resume", a.Resume); err != nil {
+		t.Fatal(err)
 	}
 	assertWaiting(port)
 
-	newPort := freeLoopbackPort(t)
-	if err := a.SetListenPort(newPort); err != nil {
-		t.Skipf("released port %d was taken before SetListenPort: %v", newPort, err)
-	}
+	newPort := setListenPortWithRetry(t, a, port)
 	assertWaiting(newPort)
 	if got := a.GetSettings().ListenPort; got != newPort {
 		t.Errorf("persisted listen port = %d, want %d", got, newPort)

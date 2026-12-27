@@ -167,8 +167,8 @@ func TestDialerUDPRespectsContextDeadline(t *testing.T) {
 			parent: func() (context.Context, context.CancelFunc) {
 				return context.WithTimeout(context.Background(), 25*time.Millisecond)
 			},
-			lookup: func(context.Context, string) ([]netip.Addr, error) {
-				time.Sleep(75 * time.Millisecond)
+			lookup: func(ctx context.Context, _ string) ([]netip.Addr, error) {
+				<-ctx.Done()
 				return public4, nil
 			},
 		},

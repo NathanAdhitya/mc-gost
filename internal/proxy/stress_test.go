@@ -89,7 +89,6 @@ func TestConcurrentAcceptsAndClose(t *testing.T) {
 				}
 			}()
 		}
-		time.Sleep(5 * time.Millisecond)
 
 		start := time.Now()
 		if err := s.Close(); err != nil {
@@ -581,15 +580,18 @@ func TestNoGoroutineGrowthAfterAbortedAndClosedConnections(t *testing.T) {
 	})
 	addr := s.Snapshot().Listening
 
-	// Warm up the accept loop and one aborted connection before sampling.
+	// Warm up the accept loop and finish one aborted handler before sampling.
 	warm, err := net.DialTimeout("tcp", addr, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = warm.Write([]byte{0x05})
 	_ = warm.Close()
-	waitFor(t, func() bool { return s.Stats().Active == 0 })
-	time.Sleep(50 * time.Millisecond)
+	waitFor(t, func() bool {
+		st := s.Stats()
+		return st.Total == 1 && st.Active == 0
+	})
+	s.tracker.waitHandlers()
 	before := runtime.NumGoroutine()
 
 	for i := 0; i < 40; i++ {
@@ -621,9 +623,10 @@ func TestNoGoroutineGrowthAfterAbortedAndClosedConnections(t *testing.T) {
 	}
 	waitFor(t, func() bool {
 		st := s.Stats()
-		return st.Active == 0 && st.Connected == 0
+		return st.Total == 61 && st.Active == 0 && st.Connected == 0
 	})
-	const slack = 8
+	s.tracker.waitHandlers()
+	const slack = 4
 	if got := waitForGoroutineLimit(before+slack, 3*time.Second); got > before+slack {
 		t.Fatalf("goroutines grew from %d to %d after closing connections", before, got)
 	}
