@@ -74,12 +74,12 @@ func TestRunDoctorRejectsInvalidDomain(t *testing.T) {
 	s, _, _ := newTestService(t)
 
 	for _, domain := range []string{"", "bad host", "127.0.0.1", "http://mc.example.com"} {
-		res, err := s.RunDoctor(domain)
-		if err == nil {
-			t.Errorf("RunDoctor(%q) succeeded", domain)
-		}
+		res := s.RunDoctor(domain)
 		if res.OK {
 			t.Errorf("RunDoctor(%q) result marked OK", domain)
+		}
+		if res.Summary == "" {
+			t.Errorf("RunDoctor(%q) returned an empty summary", domain)
 		}
 	}
 }

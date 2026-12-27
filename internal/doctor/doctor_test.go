@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"mc-gost/internal/config"
 )
@@ -14,16 +15,20 @@ import (
 const testKey = "0123456789abcdef"
 
 type fakeResolver struct {
-	mu    sync.Mutex
-	addrs map[string][]netip.Addr
-	errs  map[string]error
-	calls []string
+	mu        sync.Mutex
+	addrs     map[string][]netip.Addr
+	errs      map[string]error
+	calls     []string
+	deadlines []time.Time
 }
 
-func (f *fakeResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+func (f *fakeResolver) LookupNetIP(ctx context.Context, _, host string) ([]netip.Addr, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, host)
+	if deadline, ok := ctx.Deadline(); ok {
+		f.deadlines = append(f.deadlines, deadline)
+	}
 	if err := f.errs[host]; err != nil {
 		return nil, err
 	}
@@ -69,6 +74,61 @@ func findCheck(t *testing.T, res Result, name string) Check {
 	}
 	t.Fatalf("check %q not found in %+v", name, res.Checks)
 	return Check{}
+}
+
+func TestSharedDoctorDefaults(t *testing.T) {
+	if DefaultTimeout != 30*time.Second {
+		t.Errorf("DefaultTimeout = %s, want 30s", DefaultTimeout)
+	}
+	if !DefaultOptions().CheckDNSFilter {
+		t.Error("DefaultOptions().CheckDNSFilter = false, want true")
+	}
+
+	res, err := RunWithDefaults(context.Background(), "bad host")
+	if err == nil {
+		t.Fatal("RunWithDefaults accepted an invalid domain")
+	}
+	if res.OK || res.Summary == "" {
+		t.Errorf("RunWithDefaults invalid domain result = %+v", res)
+	}
+}
+
+func TestRunWithTimeoutAppliesTimeoutAndOptions(t *testing.T) {
+	resolver := publicResolver()
+	discoverer := &fakeDiscoverer{cfg: testConfig()}
+	const (
+		timeout   = time.Second
+		tolerance = 100 * time.Millisecond
+	)
+
+	before := time.Now()
+	res, err := runWithTimeout(context.Background(), "mc.example.com", timeout, Options{
+		Resolver:       resolver,
+		Discoverer:     discoverer,
+		CheckDNSFilter: true,
+	})
+	if err != nil {
+		t.Fatalf("runWithTimeout: %v", err)
+	}
+	if !res.OK {
+		t.Fatalf("result not OK: %+v", res)
+	}
+	if check := findCheck(t, res, "DNS filter"); !check.Warning {
+		t.Errorf("DNS filter check = %+v, want warning from enabled option", check)
+	}
+
+	resolver.mu.Lock()
+	deadlines := append([]time.Time(nil), resolver.deadlines...)
+	resolver.mu.Unlock()
+	if len(deadlines) == 0 {
+		t.Fatal("resolver saw no bounded context deadline")
+	}
+	upper := before.Add(timeout + tolerance)
+	for _, deadline := range deadlines {
+		if deadline.After(upper) {
+			t.Errorf("resolver deadline %s exceeds %s timeout bound %s", deadline, timeout, upper)
+		}
+	}
 }
 
 func TestRunOK(t *testing.T) {
@@ -149,6 +209,9 @@ func TestRunPrivateTunnelEndpointFails(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "checks failed") {
 		t.Errorf("error = %v", err)
+	}
+	for _, name := range []string{"hostname", "game host A/AAAA", "TXT + HTTPS config", "config schema", "tunnel endpoint"} {
+		findCheck(t, res, name)
 	}
 }
 

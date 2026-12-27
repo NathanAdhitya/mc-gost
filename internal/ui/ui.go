@@ -5,7 +5,6 @@ package ui
 import (
 	"context"
 	"errors"
-	"time"
 
 	"mc-gost/internal/app"
 	"mc-gost/internal/config"
@@ -87,9 +86,9 @@ func (s *Service) OpenLogFolder() error {
 	return s.openDir(s.app.OpenLogDir())
 }
 
-// RunDoctor runs client-side checks for a game hostname.
-func (s *Service) RunDoctor(domain string) (doctor.Result, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return doctor.Run(ctx, domain, doctor.Options{CheckDNSFilter: true})
+// RunDoctor runs client-side checks for a game hostname. Check failures are
+// returned in-band in Result so the UI can show partial check details.
+func (s *Service) RunDoctor(domain string) doctor.Result {
+	res, _ := doctor.RunWithDefaults(context.Background(), domain)
+	return res
 }

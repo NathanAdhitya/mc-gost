@@ -469,7 +469,8 @@ $("dev-disable").onclick = async () => {
   }
 };
 
-$("doctor-run").onclick = async () => {  const domain = $("doctor-domain").value.trim();
+$("doctor-run").onclick = async () => {
+  const domain = $("doctor-domain").value.trim();
   if (!domain) return;
   $("doctor-out").textContent = "Running checks…";
   try {
@@ -482,11 +483,11 @@ $("doctor-run").onclick = async () => {  const domain = $("doctor-domain").value
 
 function formatDoctor(res) {
   const lines = [];
-  for (const c of res.checks || []) {
+  for (const c of (res && res.checks) || []) {
     lines.push(`[${c.ok ? "ok" : c.warning ? "warn" : "FAIL"}] ${c.name}: ${c.detail}`);
   }
-  if (res.tunnel) lines.push(`tunnel: ${res.tunnel} crypt=${res.crypt} mode=${res.mode} mtu=${res.mtu}`);
-  lines.push(res.summary);
+  if (res && res.tunnel) lines.push(`tunnel: ${res.tunnel} crypt=${res.crypt} mode=${res.mode} mtu=${res.mtu}`);
+  if (res && res.summary) lines.push(res.summary);
   return lines.join("\n");
 }
 

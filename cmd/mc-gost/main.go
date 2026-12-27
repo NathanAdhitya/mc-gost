@@ -24,37 +24,44 @@ func main() {
 }
 
 func run() error {
-	a, err := app.New(app.Options{Version: version})
-	if err != nil {
-		return err
-	}
+	shutdown := &shutdownState{}
+	windows := &windowHolder{}
 
-	var wailsApp *application.App
-	service := ui.NewWithLogOpener(a, func(path string) error {
-		return wailsApp.Env.OpenFileManager(path, false)
-	})
-	var win *application.WebviewWindow
-	single := &application.SingleInstanceOptions{
-		UniqueID: "com.mcgost.app",
-		OnSecondInstanceLaunch: func(application.SecondInstanceData) {
-			if win != nil {
-				win.Show()
-				win.Focus()
-			}
-		},
-	}
-	wailsApp = application.New(application.Options{
+	// Create the Wails application (and perform the single-instance check)
+	// before app.New so a second launch exits before touching the port,
+	// settings file, or log file.
+	wailsApp := application.New(application.Options{
 		Name:        "mc-gost",
 		Description: "Minecraft Java reverse proxy over GOST KCP",
-		Services: []application.Service{
-			application.NewService(service),
-		},
 		Assets: application.AssetOptions{
 			Handler: application.BundledAssetFileServer(ui.Assets()),
 		},
-		SingleInstance: single,
-		OnShutdown:     a.Shutdown,
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID: "com.mcgost.app",
+			OnSecondInstanceLaunch: func(application.SecondInstanceData) {
+				windows.Activate()
+			},
+		},
+		OnShutdown: shutdown.Shutdown,
 	})
+
+	a, err := app.New(app.Options{Version: version})
+	if err != nil {
+		// Run has not started, so Quit is a safe no-op; returning exits the
+		// process and releases the Wails single-instance lock.
+		shutdown.Shutdown()
+		wailsApp.Quit()
+		return err
+	}
+	// Run has not started, so OnShutdown cannot fire before this point; Set
+	// still invokes shutdown immediately if an early shutdown was requested.
+	shutdown.Set(a.Shutdown)
+	defer shutdown.Shutdown()
+
+	service := ui.NewWithLogOpener(a, func(path string) error {
+		return wailsApp.Env.OpenFileManager(path, false)
+	})
+	wailsApp.RegisterService(application.NewService(service))
 
 	// Bind the listener after the single-instance check so a second launch
 	// cannot touch the port or the log file first.
@@ -64,7 +71,7 @@ func run() error {
 	if a.GetSettings().StartMinimized {
 		startState = application.WindowStateMinimised
 	}
-	win = wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
+	win := wailsApp.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:             "main",
 		Title:            "mc-gost",
 		Width:            980,
@@ -75,8 +82,15 @@ func run() error {
 		StartState:       startState,
 		BackgroundColour: application.NewRGB(24, 26, 31),
 	})
+	windows.SetWindow(func() {
+		// InvokeAsync defers activation until Run's event loop is ready even
+		// if a second launch arrived before the window was created.
+		application.InvokeAsync(func() {
+			win.UnMinimise()
+			win.Show()
+			win.Focus()
+		})
+	})
 
-	err = wailsApp.Run()
-	a.Shutdown()
-	return err
+	return wailsApp.Run()
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"time"
 
 	"mc-gost/internal/doctor"
 )
@@ -14,9 +13,7 @@ func runDoctor(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: mc-gost doctor <game-hostname>")
 		return 2
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	res, err := doctor.Run(ctx, args[0], doctor.Options{CheckDNSFilter: true})
+	res, err := doctor.RunWithDefaults(context.Background(), args[0])
 	fmt.Print(doctor.Print(res))
 	// Secrets are never printed; Result.Key is already masked.
 	if err != nil {

@@ -143,7 +143,8 @@ export function Retry() {
 }
 
 /**
- * RunDoctor runs client-side checks for a game hostname.
+ * RunDoctor runs client-side checks for a game hostname. Check failures are
+ * returned in-band in Result so the UI can show partial check details.
  * @param {string} domain
  * @returns {$CancellablePromise<doctor$0.Result>}
  */

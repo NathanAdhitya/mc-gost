@@ -36,6 +36,9 @@ type Result struct {
 	Summary string  `json:"summary"`
 }
 
+// DefaultTimeout bounds a default doctor run.
+const DefaultTimeout = 30 * time.Second
+
 // Options allows tests to inject a resolver and discovery.
 type Options struct {
 	Resolver interface {
@@ -46,6 +49,26 @@ type Options struct {
 	}
 	// CheckDNSFilter also runs the resolver/router loopback-name diagnostic.
 	CheckDNSFilter bool
+}
+
+// DefaultOptions returns the default configuration for CLI and UI doctor runs.
+func DefaultOptions() Options {
+	return Options{CheckDNSFilter: true}
+}
+
+// RunWithDefaults runs the client-side checks with the shared timeout and
+// default options used by the CLI and desktop UI.
+func RunWithDefaults(ctx context.Context, domain string) (Result, error) {
+	return runWithTimeout(ctx, domain, DefaultTimeout, DefaultOptions())
+}
+
+func runWithTimeout(ctx context.Context, domain string, timeout time.Duration, opts Options) (Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return Run(ctx, domain, opts)
 }
 
 // Run performs the client-side checks for domain.
