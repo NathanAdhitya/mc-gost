@@ -95,6 +95,10 @@ There is no installer, no auto-start, and no tray icon. Minimizing the desktop
 window keeps the proxy running; closing the window quits it. Clients connect
 with a DNS A record pointing at `127.0.0.1`.
 
+### Known Issues and Limitations
+
+- Certain routers (e.g. FRITZ!Box, OPNSense) might block DNS resolution to 127.0.0.1 (DNS rebinding protection). Workaround is to override the entry with your /ets/hosts or override it on your router.
+
 ## Server Admin Guide
 To allow players to connect with mc-gost, you need 4 components:
 - Forwarder: a server/VM/container running GOST itself (to accept KCP connections and forward them to Minecraft TCP + optional PROXY Protocol v2)
