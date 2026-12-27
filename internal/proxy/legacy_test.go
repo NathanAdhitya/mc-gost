@@ -1,12 +1,10 @@
 package proxy
 
 import (
-	"encoding/binary"
-	"io"
 	"net"
 	"testing"
-	"time"
-	"unicode/utf16"
+
+	"mc-gost/internal/testutil"
 )
 
 func TestLegacyPingForwardsCached(t *testing.T) {
@@ -17,24 +15,12 @@ func TestLegacyPingForwardsCached(t *testing.T) {
 	client := dialServer(t, s)
 	defer client.Close()
 
-	ping := legacyPing("mc.example.com", 25565)
+	ping := testutil.LegacyPing("mc.example.com", 25565)
 	if _, err := client.Write(ping); err != nil {
 		t.Fatal(err)
 	}
-	var upstream net.Conn
-	select {
-	case upstream = <-tun.queue:
-	case <-time.After(2 * time.Second):
-		t.Fatal("legacy ping did not reach the tunnel")
-	}
-	defer upstream.Close()
-	got := make([]byte, len(ping))
-	if _, err := io.ReadFull(upstream, got); err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != string(ping) {
-		t.Fatalf("legacy bytes differ:\n got %x\nwant %x", got, ping)
-	}
+	upstream := waitTunnel(t, tun)
+	readExact(t, upstream, ping)
 }
 
 func TestLegacyReplayWithReadAheadExactly(t *testing.T) {
@@ -45,7 +31,7 @@ func TestLegacyReplayWithReadAheadExactly(t *testing.T) {
 	client := dialServer(t, s)
 	defer client.Close()
 
-	ping := legacyPing("mc.example.com", 25565)
+	ping := testutil.LegacyPing("mc.example.com", 25565)
 	marker := []byte("legacy-single-write-read-ahead")
 	all := append(append([]byte{}, ping...), marker...)
 	if _, err := client.Write(all); err != nil {
@@ -65,7 +51,7 @@ func TestLegacyReplayWithReadAheadAndFragmentedWrites(t *testing.T) {
 	client := dialServer(t, s)
 	defer client.Close()
 
-	ping := legacyPing("mc.example.com", 25565)
+	ping := testutil.LegacyPing("mc.example.com", 25565)
 	marker := []byte("legacy-read-ahead")
 	all := append(append([]byte{}, ping...), marker...)
 	writeFragmented(t, client, all)
@@ -73,20 +59,4 @@ func TestLegacyReplayWithReadAheadAndFragmentedWrites(t *testing.T) {
 	upstream := waitTunnel(t, tun)
 	readExact(t, upstream, all)
 	expectNoMoreData(t, upstream)
-}
-
-func legacyPing(host string, port uint16) []byte {
-	channel := utf16.Encode([]rune("MC|PingHost"))
-	name := utf16.Encode([]rune(host))
-	b := []byte{0xfe, 0x01, 0xfa}
-	b = binary.BigEndian.AppendUint16(b, uint16(len(channel)))
-	for _, u := range channel {
-		b = binary.BigEndian.AppendUint16(b, u)
-	}
-	b = append(b, 78)
-	b = binary.BigEndian.AppendUint16(b, uint16(len(name)))
-	for _, u := range name {
-		b = binary.BigEndian.AppendUint16(b, u)
-	}
-	return binary.BigEndian.AppendUint32(b, uint32(port))
 }

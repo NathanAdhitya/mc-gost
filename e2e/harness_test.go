@@ -2,19 +2,14 @@ package e2e_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +30,7 @@ import (
 	"mc-gost/internal/logging"
 	"mc-gost/internal/proxy"
 	"mc-gost/internal/security"
+	"mc-gost/internal/testutil"
 )
 
 const (
@@ -182,7 +178,7 @@ func newHarness(t *testing.T, opts harnessOpts) *harness {
 		t.Fatal("served config metadata does not match the fixture KCP parameters")
 	}
 
-	roots, leaf := newTestCertificate(t)
+	roots, leaf := testutil.NewTestCertificate(t, configHost)
 	h.configSrv = startConfigServer(t, body, leaf, &h.configReqs)
 
 	h.dns = startDNS(t)
@@ -507,67 +503,6 @@ func startConfigServer(t *testing.T, body []byte, cert tls.Certificate, requests
 	return srv
 }
 
-func newTestCertificate(t *testing.T) (*x509.CertPool, tls.Certificate) {
-	t.Helper()
-
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate CA key: %v", err)
-	}
-	caTemplate := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "mc-gost e2e CA"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		IsCA:                  true,
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
-		BasicConstraintsValid: true,
-	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
-	if err != nil {
-		t.Fatalf("create CA certificate: %v", err)
-	}
-	caCert, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		t.Fatalf("parse CA certificate: %v", err)
-	}
-
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate leaf key: %v", err)
-	}
-	leafTemplate := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: configHost},
-		DNSNames:     []string{configHost},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, caKey)
-	if err != nil {
-		t.Fatalf("create leaf certificate: %v", err)
-	}
-
-	roots := x509.NewCertPool()
-	roots.AddCert(caCert)
-	return roots, tls.Certificate{
-		Certificate: [][]byte{leafDER},
-		PrivateKey:  leafKey,
-		Leaf:        mustParseCert(t, leafDER),
-	}
-}
-
-func mustParseCert(t *testing.T, der []byte) *x509.Certificate {
-	t.Helper()
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatalf("parse certificate: %v", err)
-	}
-	return cert
-}
-
 // -----------------------------------------------------------------------------
 // mock Minecraft upstream
 
@@ -775,7 +710,29 @@ func (c *upstreamConn) writeAll(t *testing.T, b []byte) {
 // -----------------------------------------------------------------------------
 // Minecraft client helpers (raw bytes only)
 
-func appendVarInt(dst []byte, v int) []byte {
+func writeAll(t *testing.T, w io.Writer, b []byte) {
+	t.Helper()
+	if err := writeBytes(w, b); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+}
+
+func writeBytes(w io.Writer, b []byte) error {
+	if conn, ok := w.(net.Conn); ok {
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	}
+	_, err := w.Write(b)
+	return err
+}
+
+// -----------------------------------------------------------------------------
+// Independent reference wire codec for expectations and response decoding.
+//
+// These helpers deliberately do not use mcproto or internal/testutil so a
+// regression in the production wire codec cannot move both the expected bytes
+// and the decoder used to check them.
+
+func refAppendVarInt(dst []byte, v int) []byte {
 	u := uint32(v)
 	for {
 		b := byte(u & 0x7f)
@@ -790,44 +747,7 @@ func appendVarInt(dst []byte, v int) []byte {
 	}
 }
 
-func frame(payload []byte) []byte {
-	out := appendVarInt(nil, len(payload))
-	return append(out, payload...)
-}
-
-func handshakeBytes(host string, protocol int32, nextState int32) []byte {
-	payload := appendVarInt(nil, 0)
-	payload = appendVarInt(payload, int(protocol))
-	payload = appendVarInt(payload, len(host))
-	payload = append(payload, host...)
-	payload = append(payload, byte(25565>>8), byte(25565&0xff))
-	payload = appendVarInt(payload, int(nextState))
-	return frame(payload)
-}
-
-func statusRequestBytes() []byte {
-	return frame([]byte{0x00})
-}
-
-func pingBytes() []byte {
-	return frame([]byte{0x01, 1, 2, 3, 4, 5, 6, 7, 8})
-}
-
-func loginStartBytes(name string) []byte {
-	payload := appendVarInt(nil, 0)
-	payload = appendVarInt(payload, len(name))
-	payload = append(payload, name...)
-	return frame(payload)
-}
-
-func statusResponseBytes(body string) []byte {
-	payload := appendVarInt(nil, 0)
-	payload = appendVarInt(payload, len(body))
-	payload = append(payload, body...)
-	return frame(payload)
-}
-
-func readVarInt(r io.ByteReader) (int, error) {
+func refReadVarInt(r io.ByteReader) (int, error) {
 	value := 0
 	for i := 0; i < 5; i++ {
 		b, err := r.ReadByte()
@@ -842,9 +762,24 @@ func readVarInt(r io.ByteReader) (int, error) {
 	return 0, errors.New("VarInt longer than 5 bytes")
 }
 
-func readFrame(t *testing.T, br *bufio.Reader) []byte {
+func refFrame(payload []byte) []byte {
+	out := refAppendVarInt(nil, len(payload))
+	return append(out, payload...)
+}
+
+func refStatusResponsePayload(body string) []byte {
+	payload := refAppendVarInt(nil, 0)
+	payload = refAppendVarInt(payload, len(body))
+	return append(payload, body...)
+}
+
+func refStatusResponseBytes(body string) []byte {
+	return refFrame(refStatusResponsePayload(body))
+}
+
+func refReadFrame(t *testing.T, br *bufio.Reader) []byte {
 	t.Helper()
-	n, err := readVarInt(br)
+	n, err := refReadVarInt(br)
 	if err != nil {
 		t.Fatalf("read frame length: %v", err)
 	}
@@ -858,17 +793,18 @@ func readFrame(t *testing.T, br *bufio.Reader) []byte {
 	return buf
 }
 
-func writeAll(t *testing.T, w io.Writer, b []byte) {
+func refDecodeStatusPayload(t *testing.T, payload []byte) []byte {
 	t.Helper()
-	if err := writeBytes(w, b); err != nil {
-		t.Fatalf("write: %v", err)
+	if len(payload) == 0 || payload[0] != 0x00 {
+		t.Fatalf("status response payload = %x, want packet ID 0x00", payload)
 	}
-}
-
-func writeBytes(w io.Writer, b []byte) error {
-	if conn, ok := w.(net.Conn); ok {
-		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	r := bytes.NewReader(payload[1:])
+	n, err := refReadVarInt(r)
+	if err != nil {
+		t.Fatalf("read status JSON length: %v", err)
 	}
-	_, err := w.Write(b)
-	return err
+	if n <= 0 || n != r.Len() {
+		t.Fatalf("status JSON length %d != body length %d (payload %x)", n, r.Len(), payload)
+	}
+	return payload[len(payload)-r.Len():]
 }

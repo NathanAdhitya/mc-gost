@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"mc-gost/internal/config"
+	"mc-gost/internal/testutil"
 )
 
 func TestStatusThrottleStopsDiscovery(t *testing.T) {
@@ -39,10 +40,10 @@ func TestStatusThrottleStopsDiscovery(t *testing.T) {
 
 	first := dialServer(t, s)
 	br := bufio.NewReader(first)
-	if _, err := first.Write(append(handshakeBytes("mc.example.com", 763, 1), statusRequestBytes()...)); err != nil {
+	if _, err := first.Write(append(testutil.Handshake("mc.example.com", 763, 1), testutil.StatusRequest()...)); err != nil {
 		t.Fatal(err)
 	}
-	_ = readTestPacket(t, br)
+	_ = testutil.ReadFrame(t, br, 1<<16)
 	first.Close()
 	select {
 	case <-started:
@@ -52,7 +53,7 @@ func TestStatusThrottleStopsDiscovery(t *testing.T) {
 
 	second := dialServer(t, s)
 	defer second.Close()
-	if _, err := second.Write(handshakeBytes("mc.example.com", 763, 1)); err != nil {
+	if _, err := second.Write(testutil.Handshake("mc.example.com", 763, 1)); err != nil {
 		t.Fatal(err)
 	}
 	expectClosed(t, second)
@@ -95,7 +96,7 @@ func TestLoginAndTransferBypassStatusThrottle(t *testing.T) {
 
 			// A status ping is closed without touching discovery or the tunnel.
 			statusConn := dialServer(t, s)
-			if _, err := statusConn.Write(append(handshakeBytes("mc.example.com", 778, 1), statusRequestBytes()...)); err != nil {
+			if _, err := statusConn.Write(append(testutil.Handshake("mc.example.com", 778, 1), testutil.StatusRequest()...)); err != nil {
 				statusConn.Close()
 				t.Fatal(err)
 			}
@@ -108,7 +109,7 @@ func TestLoginAndTransferBypassStatusThrottle(t *testing.T) {
 			// Login and transfer are not governed by the status bucket.
 			client := dialServer(t, s)
 			defer client.Close()
-			handshake := handshakeBytes("mc.example.com", 778, tc.state)
+			handshake := testutil.Handshake("mc.example.com", 778, tc.state)
 			all := append(append([]byte{}, handshake...), tc.tail...)
 			if _, err := client.Write(all); err != nil {
 				t.Fatal(err)
@@ -119,16 +120,5 @@ func TestLoginAndTransferBypassStatusThrottle(t *testing.T) {
 				t.Fatalf("tunnel dials = %d, want 1", got)
 			}
 		})
-	}
-}
-
-func waitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("condition not met")
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
 }

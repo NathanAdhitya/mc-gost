@@ -46,6 +46,10 @@ func appendUTF16(b []byte, units []uint16) []byte {
 	return b
 }
 
+// legacyBuild and legacyPingBytes intentionally stay local to package mcproto:
+// the shared internal/testutil fixtures import mcproto, so using them from
+// these same-package tests would create an import cycle.
+
 // legacyBuild builds a 1.6 ping from raw UTF-16 code units.
 func legacyBuild(channel, host []uint16, protocol byte, port int32) []byte {
 	b := []byte{0xfe, 0x01, 0xfa}

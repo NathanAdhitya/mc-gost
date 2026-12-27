@@ -17,6 +17,7 @@ import (
 	"mc-gost/internal/config"
 	"mc-gost/internal/logging"
 	"mc-gost/internal/mcproto"
+	"mc-gost/internal/testutil"
 )
 
 func TestSyntheticStatusFirstPing(t *testing.T) {
@@ -55,7 +56,7 @@ func TestSyntheticStatusFirstPing(t *testing.T) {
 			defer conn.Close()
 			br := bufio.NewReader(conn)
 
-			preamble := append(handshakeBytes("mc.example.com", tc.protocol, 1), statusRequestBytes()...)
+			preamble := append(testutil.Handshake("mc.example.com", tc.protocol, 1), testutil.StatusRequest()...)
 			if _, err := conn.Write(preamble); err != nil {
 				t.Fatal(err)
 			}
@@ -67,20 +68,8 @@ func TestSyntheticStatusFirstPing(t *testing.T) {
 			if !bytes.Equal(raw, wantRaw) {
 				t.Fatalf("raw status frame = %x, want %x", raw, wantRaw)
 			}
-			if len(payload) == 0 || payload[0] != 0x00 {
-				t.Fatalf("synthetic status payload = %x", payload)
-			}
 
-			jsonReader := &sliceReader{b: payload[1:]}
-			jsonLen, err := mcproto.ReadVarInt(jsonReader)
-			if err != nil {
-				t.Fatalf("read status JSON length: %v", err)
-			}
-			jsonHeaderBytes := jsonReader.i
-			body := payload[1+jsonHeaderBytes:]
-			if jsonLen <= 0 || int(jsonLen) != len(body) {
-				t.Fatalf("json length %d != body length %d (payload %x)", jsonLen, len(body), payload)
-			}
+			body, jsonHeaderBytes := testutil.StatusResponseBody(t, payload)
 			if len(body) > 4<<10 {
 				t.Fatalf("synthetic status JSON is %d bytes, want <= %d", len(body), 4<<10)
 			}
@@ -119,11 +108,11 @@ func TestSyntheticStatusFirstPing(t *testing.T) {
 				t.Fatalf("synthetic description = %q", status.Description.Text)
 			}
 
-			ping := []byte{0x01, 1, 2, 3, 4, 5, 6, 7, 8}
+			ping := testutil.PingPayload()
 			if err := mcproto.WriteFrame(conn, ping); err != nil {
 				t.Fatal(err)
 			}
-			pong := readTestPacket(t, br)
+			pong := testutil.ReadFrame(t, br, 1<<16)
 			if !bytes.Equal(pong, ping) {
 				t.Fatalf("pong = %x, want %x", pong, ping)
 			}
@@ -158,7 +147,7 @@ func TestLoginAndTransferNeverSynthetic(t *testing.T) {
 			})
 			conn := dialServer(t, s)
 			defer conn.Close()
-			if _, err := conn.Write(handshakeBytes("mc.example.com", 778, tc.state)); err != nil {
+			if _, err := conn.Write(testutil.Handshake("mc.example.com", 778, tc.state)); err != nil {
 				t.Fatal(err)
 			}
 			expectClosed(t, conn)
@@ -179,7 +168,7 @@ func TestForwardsHandshakeAndReadAheadExactly(t *testing.T) {
 	defer client.Close()
 	// Handshake, status request, and a follow-up ping in one write. The proxy
 	// must replay the exact bytes it read and continue with the rest.
-	handshake := handshakeBytes("mc.example.com", 763, 2)
+	handshake := testutil.Handshake("mc.example.com", 763, 2)
 	login := []byte{0x10, 0x00, 0x07, 'C', 'r', 'e', 'e', 'p', 'e', 'r'}
 	all := append(append([]byte{}, handshake...), login...)
 	if _, err := client.Write(all); err != nil {
@@ -341,7 +330,7 @@ func TestAbortedConnectionsDoNotLeak(t *testing.T) {
 	}
 	_, _ = warm.Write([]byte{0x01, 0xff})
 	_ = warm.Close()
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "warm-up connection cleanup", time.Second, func() bool {
 		st := s.Stats()
 		return st.Total == 1 && st.Active == 0
 	})
@@ -356,7 +345,7 @@ func TestAbortedConnectionsDoNotLeak(t *testing.T) {
 		_, _ = c.Write([]byte{0x01, 0xff})
 		_ = c.Close()
 	}
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "aborted connection cleanup", time.Second, func() bool {
 		st := s.Stats()
 		return st.Total == 51 && st.Active == 0
 	})
@@ -373,7 +362,7 @@ func TestCloseUnblocksActiveTunnel(t *testing.T) {
 	s := startTestServer(t, Options{Discovery: disc, Tunnels: tun})
 	client := dialServer(t, s)
 	defer client.Close()
-	if _, err := client.Write(handshakeBytes("mc.example.com", 763, 2)); err != nil {
+	if _, err := client.Write(testutil.Handshake("mc.example.com", 763, 2)); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -484,57 +473,6 @@ func testConfig() config.Config {
 	}
 }
 
-func handshakeBytes(host string, protocol, state int32) []byte {
-	body := mcproto.AppendVarInt(nil, 0)
-	body = mcproto.AppendVarInt(body, protocol)
-	body = mcproto.AppendVarInt(body, int32(len(host)))
-	body = append(body, host...)
-	body = append(body, byte(25565>>8), byte(25565&0xff))
-	body = mcproto.AppendVarInt(body, state)
-	return append(mcproto.AppendVarInt(nil, int32(len(body))), body...)
-}
-
-func statusRequestBytes() []byte {
-	return frameBytes([]byte{0x00})
-}
-
-func frameBytes(payload []byte) []byte {
-	return append(mcproto.AppendVarInt(nil, int32(len(payload))), payload...)
-}
-
-func readTestPacket(t *testing.T, br *bufio.Reader) []byte {
-	t.Helper()
-	payload, err := mcproto.ReadFrame(br, 1<<16)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return payload
-}
-
-func readTestVarInt(t *testing.T, b []byte) (int32, int) {
-	t.Helper()
-	r := &sliceReader{b: b}
-	v, err := mcproto.ReadVarInt(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return v, r.i
-}
-
-type sliceReader struct {
-	b []byte
-	i int
-}
-
-func (s *sliceReader) ReadByte() (byte, error) {
-	if s.i >= len(s.b) {
-		return 0, io.EOF
-	}
-	c := s.b[s.i]
-	s.i++
-	return c, nil
-}
-
 func TestStatsCountsConnections(t *testing.T) {
 	cfg := testConfig()
 	disc := &fakeDiscovery{cached: &cfg}
@@ -547,11 +485,11 @@ func TestStatsCountsConnections(t *testing.T) {
 
 	// Status connection forwarded through the tunnel.
 	client := dialServer(t, s)
-	if _, err := client.Write(append(handshakeBytes("mc.example.com", 763, 1), statusRequestBytes()...)); err != nil {
+	if _, err := client.Write(append(testutil.Handshake("mc.example.com", 763, 1), testutil.StatusRequest()...)); err != nil {
 		t.Fatal(err)
 	}
 	upstream := <-tun.queue
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "status connection stats", time.Second, func() bool {
 		st := s.Stats()
 		return st.Active == 1 && st.Connected == 1
 	})
@@ -561,18 +499,18 @@ func TestStatsCountsConnections(t *testing.T) {
 	}
 	client.Close()
 	upstream.Close()
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "status connection close", time.Second, func() bool {
 		st := s.Stats()
 		return st.Active == 0 && st.Connected == 0
 	})
 
 	// Login connection.
 	client = dialServer(t, s)
-	if _, err := client.Write(handshakeBytes("mc.example.com", 763, 2)); err != nil {
+	if _, err := client.Write(testutil.Handshake("mc.example.com", 763, 2)); err != nil {
 		t.Fatal(err)
 	}
 	upstream = <-tun.queue
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "login connection stats", time.Second, func() bool {
 		st := s.Stats()
 		return st.Active == 1 && st.Connected == 1
 	})
@@ -582,7 +520,7 @@ func TestStatsCountsConnections(t *testing.T) {
 	}
 	client.Close()
 	upstream.Close()
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "login connection close", time.Second, func() bool {
 		st := s.Stats()
 		return st.Active == 0 && st.Connected == 0
 	})

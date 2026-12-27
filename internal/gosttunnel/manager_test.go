@@ -16,6 +16,7 @@ import (
 
 	"mc-gost/internal/config"
 	"mc-gost/internal/logging"
+	"mc-gost/internal/testutil"
 )
 
 const testKey = "test-key-0123456789"
@@ -267,18 +268,6 @@ func trackedState(b *trackedDialer) (closed bool, conns int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.closed, len(b.conns)
-}
-
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
 }
 
 func TestDialRetriesWithFreshGeneration(t *testing.T) {
@@ -536,7 +525,7 @@ func TestCloseUnblocksDialAndRejectsNewDials(t *testing.T) {
 		result <- err
 	}()
 
-	waitFor(t, "first dialer", func() bool { return r.factory.count() > 0 })
+	testutil.WaitFor(t, "first dialer", 3*time.Second, func() bool { return r.factory.count() > 0 })
 	d := r.factory.dialer(t, 0)
 	select {
 	case <-d.started:
@@ -697,7 +686,7 @@ func TestManagerStreamAndCloseDoNotLeakGoroutines(t *testing.T) {
 	}
 	r.m.Close()
 
-	waitFor(t, "stream and manager goroutines to drain", func() bool {
+	testutil.WaitFor(t, "stream and manager goroutines to drain", 3*time.Second, func() bool {
 		return runtime.NumGoroutine() <= baseline+1
 	})
 	if got := runtime.NumGoroutine(); got > baseline+1 {

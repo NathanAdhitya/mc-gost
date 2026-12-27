@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -10,7 +11,31 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"mc-gost/internal/testutil"
 )
+
+// TestReferenceWireCodecMultiByteVarInt verifies the independent e2e codec
+// encodes and decodes multi-byte frame and string lengths.
+func TestReferenceWireCodecMultiByteVarInt(t *testing.T) {
+	body := strings.Repeat("a", 300)
+	payload := refStatusResponsePayload(body)
+	if payload[1]&0x80 == 0 {
+		t.Fatalf("status JSON length VarInt = %x, want multi-byte", payload[1:3])
+	}
+	frame := refStatusResponseBytes(body)
+	if frame[0]&0x80 == 0 {
+		t.Fatalf("frame length VarInt = %x, want multi-byte", frame[:2])
+	}
+	got := refReadFrame(t, bufio.NewReader(bytes.NewReader(frame)))
+	if string(got) != string(payload) {
+		t.Fatalf("decoded frame payload differs from encoded payload")
+	}
+	decoded := refDecodeStatusPayload(t, got)
+	if string(decoded) != body {
+		t.Fatalf("decoded status body differs")
+	}
+}
 
 // TestStatusThroughTunnel is the primary happy path: a real DNS TXT lookup,
 // TLS config fetch, GOST KCP forwarder, and mock Minecraft upstream. It asserts
@@ -24,31 +49,30 @@ func TestStatusThroughTunnel(t *testing.T) {
 	defer conn.Close()
 	br := bufio.NewReader(conn)
 
-	preamble := append(handshakeBytes(gameHost, 778, 1), statusRequestBytes()...)
+	preamble := append(testutil.Handshake(gameHost, 778, 1), testutil.StatusRequest()...)
 	writeAll(t, conn, preamble)
 
 	uc := h.upstream.next(t, 5*time.Second)
 	h.assertProxyHeader(t, uc)
 	uc.readExact(t, preamble)
 
-	uc.writeAll(t, statusResponseBytes(testStatusJSON))
+	uc.writeAll(t, refStatusResponseBytes(testStatusJSON))
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	got := readFrame(t, br)
-	want := append([]byte{0x00}, appendVarInt(nil, len(testStatusJSON))...)
-	want = append(want, testStatusJSON...)
+	got := refReadFrame(t, br)
+	want := refStatusResponsePayload(testStatusJSON)
 	if string(got) != string(want) {
 		t.Fatalf("status payload differs:\n got %q\nwant %q", got, want)
 	}
 
 	// The ping is sent after the status response, so it travels through the
 	// live pipe rather than the replayed handshake buffer.
-	ping := pingBytes()
+	ping := testutil.Ping()
 	writeAll(t, conn, ping)
 	uc.readExact(t, ping)
 	uc.writeAll(t, ping)
 
-	gotPong := readFrame(t, br)
-	wantPong := []byte{0x01, 1, 2, 3, 4, 5, 6, 7, 8}
+	gotPong := refReadFrame(t, br)
+	wantPong := testutil.PingPayload()
 	if string(gotPong) != string(wantPong) {
 		t.Fatalf("pong payload = %x, want %x", gotPong, wantPong)
 	}
@@ -69,7 +93,7 @@ func TestLoginReplay(t *testing.T) {
 	// must be replayed exactly once, not once from the handshake recorder and
 	// again from the pipe.
 	markerA := []byte("client-marker-A")
-	preamble := append(handshakeBytes(gameHost, 770, 2), loginStartBytes("E2EPlayer")...)
+	preamble := append(testutil.Handshake(gameHost, 770, 2), testutil.LoginStart("E2EPlayer")...)
 	preamble = append(preamble, markerA...)
 	writeAll(t, conn, preamble)
 
@@ -114,7 +138,7 @@ func TestTransferReplay(t *testing.T) {
 	defer conn.Close()
 	br := bufio.NewReader(conn)
 
-	preamble := append(handshakeBytes(gameHost, 778, 3), loginStartBytes("TransferPlayer")...)
+	preamble := append(testutil.Handshake(gameHost, 778, 3), testutil.LoginStart("TransferPlayer")...)
 	writeAll(t, conn, preamble)
 
 	uc := h.upstream.next(t, 5*time.Second)
@@ -145,16 +169,16 @@ func TestForgeMarkerPreserved(t *testing.T) {
 
 	// 763 is 1.20.1; the marker is a Forge 1.20+ FML3 suffix.
 	rawHost := gameHost + "\x00FML3\x00"
-	preamble := append(handshakeBytes(rawHost, 763, 1), statusRequestBytes()...)
+	preamble := append(testutil.Handshake(rawHost, 763, 1), testutil.StatusRequest()...)
 	writeAll(t, conn, preamble)
 
 	uc := h.upstream.next(t, 5*time.Second)
 	h.assertProxyHeader(t, uc)
 	uc.readExact(t, preamble)
 
-	uc.writeAll(t, statusResponseBytes(testStatusJSON))
+	uc.writeAll(t, refStatusResponseBytes(testStatusJSON))
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	got := readFrame(t, br)
+	got := refReadFrame(t, br)
 	if len(got) == 0 || got[0] != 0x00 {
 		t.Fatalf("status payload = %x", got)
 	}
@@ -185,21 +209,17 @@ func TestWrongKCPKey(t *testing.T) {
 	baseCsum := h.manager.Stats().KCP.InCsumErrors
 	conn := h.dialProxy()
 	defer conn.Close()
-	handshake := handshakeBytes(gameHost, 763, 2)
+	handshake := testutil.Handshake(gameHost, 763, 2)
 	writeAll(t, conn, handshake)
 
-	deadline := time.Now().Add(3 * time.Second)
-	for {
+	rejected := testutil.Poll(3*time.Second, func() bool {
 		if got := h.upstream.accepts.Load(); got != 0 {
 			t.Fatalf("wrong-key login reached the upstream (accepts=%d)", got)
 		}
-		if h.manager.Stats().KCP.InCsumErrors > baseCsum {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("fixture did not reject wrong-key packets: InCsumErrors=%d baseline=%d", h.manager.Stats().KCP.InCsumErrors, baseCsum)
-		}
-		time.Sleep(time.Millisecond)
+		return h.manager.Stats().KCP.InCsumErrors > baseCsum
+	})
+	if !rejected {
+		t.Fatalf("fixture did not reject wrong-key packets: InCsumErrors=%d baseline=%d", h.manager.Stats().KCP.InCsumErrors, baseCsum)
 	}
 
 	st := h.manager.Stats()
@@ -234,15 +254,15 @@ func TestKCPKeepAliveActive(t *testing.T) {
 	conn := h.dialProxy()
 	defer conn.Close()
 	br := bufio.NewReader(conn)
-	preamble := append(handshakeBytes(gameHost, 778, 1), statusRequestBytes()...)
+	preamble := append(testutil.Handshake(gameHost, 778, 1), testutil.StatusRequest()...)
 	writeAll(t, conn, preamble)
 
 	uc := h.upstream.next(t, 5*time.Second)
 	h.assertProxyHeader(t, uc)
 	uc.readExact(t, preamble)
-	uc.writeAll(t, statusResponseBytes(testStatusJSON))
+	uc.writeAll(t, refStatusResponseBytes(testStatusJSON))
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	got := readFrame(t, br)
+	got := refReadFrame(t, br)
 	if len(got) == 0 || got[0] != 0x00 || !strings.Contains(string(got), "e2e-upstream") {
 		t.Fatalf("status payload = %q", got)
 	}
@@ -297,7 +317,7 @@ func TestUpstreamDown(t *testing.T) {
 
 	conn := h.dialProxy()
 	defer conn.Close()
-	writeAll(t, conn, handshakeBytes(gameHost, 763, 2))
+	writeAll(t, conn, testutil.Handshake(gameHost, 763, 2))
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	var one [1]byte
@@ -338,7 +358,7 @@ func TestUpstreamTargetDown(t *testing.T) {
 
 	conn := h.dialProxy()
 	defer conn.Close()
-	writeAll(t, conn, handshakeBytes(gameHost, 763, 2))
+	writeAll(t, conn, testutil.Handshake(gameHost, 763, 2))
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	var one [1]byte
@@ -399,7 +419,7 @@ func TestShutdownWithActiveConnection(t *testing.T) {
 
 	conn := h.dialProxy()
 	defer conn.Close()
-	preamble := append(handshakeBytes(gameHost, 770, 2), loginStartBytes("ShutdownPlayer")...)
+	preamble := append(testutil.Handshake(gameHost, 770, 2), testutil.LoginStart("ShutdownPlayer")...)
 	writeAll(t, conn, preamble)
 
 	uc := h.upstream.next(t, 5*time.Second)
@@ -452,22 +472,13 @@ func TestColdStatusSynthetic(t *testing.T) {
 	defer conn.Close()
 	br := bufio.NewReader(conn)
 
-	writeAll(t, conn, append(handshakeBytes(gameHost, 778, 1), statusRequestBytes()...))
+	writeAll(t, conn, append(testutil.Handshake(gameHost, 778, 1), testutil.StatusRequest()...))
 
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	payload := readFrame(t, br)
-	if len(payload) < 2 || payload[0] != 0x00 {
-		t.Fatalf("synthetic status payload = %x", payload)
-	}
-	jsonReader := bytesReaderFrom(payload[1:])
-	n, err := readVarInt(jsonReader)
-	if err != nil {
-		t.Fatalf("read synthetic status JSON length: %v", err)
-	}
-	headerBytes := len(payload[1:]) - len(jsonReader.b)
-	body := payload[1+headerBytes:]
-	if n <= 0 || n > 4<<10 || n != len(body) {
-		t.Fatalf("synthetic status JSON length %d does not match bounded body length %d", n, len(body))
+	payload := refReadFrame(t, br)
+	body := refDecodeStatusPayload(t, payload)
+	if len(body) > 4<<10 {
+		t.Fatalf("synthetic status JSON is %d bytes, want <= %d", len(body), 4<<10)
 	}
 	var status struct {
 		Version struct {
@@ -501,11 +512,12 @@ func TestColdStatusSynthetic(t *testing.T) {
 		t.Fatal("discovery did not start while the synthetic response was served")
 	}
 
-	ping := pingBytes()
+	ping := testutil.Ping()
 	writeAll(t, conn, ping)
-	got := readFrame(t, br)
-	if string(got) != string(ping[1:]) {
-		t.Fatalf("synthetic pong = %x, want %x", got, ping[1:])
+	got := refReadFrame(t, br)
+	wantPong := testutil.PingPayload()
+	if string(got) != string(wantPong) {
+		t.Fatalf("synthetic pong = %x, want %x", got, wantPong)
 	}
 
 	// The synthetic connection closes after the pong.
@@ -520,22 +532,6 @@ func TestColdStatusSynthetic(t *testing.T) {
 	if got := h.upstream.accepts.Load(); got != 0 {
 		t.Fatalf("upstream accepts during synthetic status = %d, want 0", got)
 	}
-}
-
-// bytesReader adapts a byte slice to io.ByteReader without importing bytes.
-type bytesReader struct {
-	b []byte
-}
-
-func bytesReaderFrom(b []byte) *bytesReader { return &bytesReader{b: b} }
-
-func (b *bytesReader) ReadByte() (byte, error) {
-	if len(b.b) == 0 {
-		return 0, io.EOF
-	}
-	c := b.b[0]
-	b.b = b.b[1:]
-	return c, nil
 }
 
 // assertProxyHeader checks the PROXY v2 source address and the fixture

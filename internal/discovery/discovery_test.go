@@ -2,16 +2,11 @@ package discovery
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +19,7 @@ import (
 
 	"mc-gost/internal/config"
 	"mc-gost/internal/security"
+	"mc-gost/internal/testutil"
 )
 
 const testConfigBody = `{"version":1,"host":"tunnel.example.com","port":8443,"crypt":"aes","key":"0123456789abcdef","mode":"fast"}`
@@ -103,7 +99,7 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T, handler http.HandlerFunc) *testEnv {
 	t.Helper()
-	roots, cert := newTestCertificate(t)
+	roots, cert := testutil.NewTestCertificate(t, "config.example.com")
 	env := &testEnv{}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		env.http.Add(1)
@@ -124,54 +120,6 @@ func newTestEnv(t *testing.T, handler http.HandlerFunc) *testEnv {
 		return d.DialContext(ctx, network, target)
 	}
 	return env
-}
-
-func newTestCertificate(t *testing.T) (*x509.CertPool, tls.Certificate) {
-	t.Helper()
-
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate CA key: %v", err)
-	}
-	caTemplate := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "mc-gost discovery test CA"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		IsCA:                  true,
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
-		BasicConstraintsValid: true,
-	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
-	if err != nil {
-		t.Fatalf("create CA certificate: %v", err)
-	}
-	caCert, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		t.Fatalf("parse CA certificate: %v", err)
-	}
-
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generate leaf key: %v", err)
-	}
-	leafTemplate := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: "config.example.com"},
-		DNSNames:     []string{"config.example.com"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, caKey)
-	if err != nil {
-		t.Fatalf("create leaf certificate: %v", err)
-	}
-
-	pool := x509.NewCertPool()
-	pool.AddCert(caCert)
-	return pool, tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}
 }
 
 func writeTestConfig(w http.ResponseWriter, _ *http.Request) {

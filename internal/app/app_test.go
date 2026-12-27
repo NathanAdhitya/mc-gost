@@ -18,6 +18,7 @@ import (
 	"mc-gost/internal/config"
 	"mc-gost/internal/security"
 	"mc-gost/internal/settings"
+	"mc-gost/internal/testutil"
 )
 
 func intp(v int) *int    { return &v }
@@ -44,32 +45,14 @@ func newTestApp(t *testing.T, settingsPath, logPath string) *App {
 	return a
 }
 
-const ephemeralPortAttempts = 10
-
-// freeLoopbackPort releases an ephemeral port for the app to bind. Collisions
-// between release and bind are handled by bounded retries in the helpers below.
-func freeLoopbackPort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release port: %v", err)
-	}
-	return port
-}
-
 // startTestAppOnFreePort seeds a free loopback port, starts the app, and
 // retries the release/bind race a bounded number of times before failing.
 func startTestAppOnFreePort(t *testing.T, settingsPath, logPath string, opts Options) (*App, int) {
 	t.Helper()
-	var lastErr error
-	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
-		port := freeLoopbackPort(t)
+	var a *App
+	port := testutil.RetryFreeLoopbackPort(t, "app start failed", testutil.EphemeralPortAttempts, func(port int) error {
 		if port == settings.DefaultListenPort {
-			continue
+			return errors.New("ephemeral port is the default listen port")
 		}
 		if err := (settings.Settings{ListenPort: port}).Save(settingsPath); err != nil {
 			t.Fatalf("seed settings: %v", err)
@@ -77,20 +60,19 @@ func startTestAppOnFreePort(t *testing.T, settingsPath, logPath string, opts Opt
 		opts.SettingsPath = settingsPath
 		opts.LogPath = logPath
 		opts.Version = "test"
-		a, err := New(opts)
+		candidate, err := New(opts)
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		if err := a.Start(); err != nil {
-			a.Shutdown()
-			lastErr = err
-			continue
+		if err := candidate.Start(); err != nil {
+			candidate.Shutdown()
+			return err
 		}
-		t.Cleanup(a.Shutdown)
-		return a, port
-	}
-	t.Fatalf("app start failed after %d ephemeral port attempts: %v", ephemeralPortAttempts, lastErr)
-	return nil, 0
+		a = candidate
+		return nil
+	})
+	t.Cleanup(a.Shutdown)
+	return a, port
 }
 
 // retryAppCall runs fn a bounded number of times and fails the test if every
@@ -98,33 +80,25 @@ func startTestAppOnFreePort(t *testing.T, settingsPath, logPath string, opts Opt
 func retryAppCall(t *testing.T, what string, fn func() error) error {
 	t.Helper()
 	var lastErr error
-	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+	for attempt := 0; attempt < testutil.EphemeralPortAttempts; attempt++ {
 		if err := fn(); err != nil {
 			lastErr = err
 			continue
 		}
 		return nil
 	}
-	t.Fatalf("%s failed after %d attempts: %v", what, ephemeralPortAttempts, lastErr)
+	t.Fatalf("%s failed after %d attempts: %v", what, testutil.EphemeralPortAttempts, lastErr)
 	return lastErr
 }
 
 func setListenPortWithRetry(t *testing.T, a *App, oldPort int) int {
 	t.Helper()
-	var lastErr error
-	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
-		port := freeLoopbackPort(t)
+	return testutil.RetryFreeLoopbackPort(t, "SetListenPort failed", testutil.EphemeralPortAttempts, func(port int) error {
 		if port == oldPort {
-			continue
+			return errors.New("ephemeral port equals the current listen port")
 		}
-		if err := a.SetListenPort(port); err != nil {
-			lastErr = err
-			continue
-		}
-		return port
-	}
-	t.Fatalf("SetListenPort failed after %d attempts: %v", ephemeralPortAttempts, lastErr)
-	return 0
+		return a.SetListenPort(port)
+	})
 }
 
 func TestNewDefaults(t *testing.T) {
@@ -176,7 +150,7 @@ func TestStatsInitial(t *testing.T) {
 
 func TestSaveSettingsRoundTrip(t *testing.T) {
 	settingsPath, logPath, _ := testPaths(t)
-	port := freeLoopbackPort(t)
+	port := testutil.FreeLoopbackPort(t)
 	if err := (settings.Settings{ListenPort: port}).Save(settingsPath); err != nil {
 		t.Fatalf("seed settings: %v", err)
 	}
@@ -444,13 +418,9 @@ func TestStartupDNSWarningBannerAndDismissal(t *testing.T) {
 	if st.DNSWarningDismissed {
 		t.Fatal("DNS warning reported dismissed before DismissDNSWarning")
 	}
-	deadline := time.Now().Add(time.Second)
-	for a.Status().Active != 1 {
-		if time.Now().After(deadline) {
-			t.Fatalf("listener did not accept connection: %+v", a.Status())
-		}
-		time.Sleep(time.Millisecond)
-	}
+	testutil.WaitFor(t, "listener connection", time.Second, func() bool {
+		return a.Status().Active == 1
+	})
 	st = a.Status()
 	if st.State != "Connecting" || st.Listening != addr || st.ListenPort != port || st.Active != 1 {
 		t.Fatalf("status changed by DNS warning: %+v", st)

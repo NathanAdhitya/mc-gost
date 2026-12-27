@@ -24,6 +24,7 @@ import (
 	"mc-gost/internal/gosttunnel"
 	"mc-gost/internal/proxy"
 	"mc-gost/internal/security"
+	"mc-gost/internal/testutil"
 )
 
 type lockedBuffer struct {
@@ -49,56 +50,28 @@ func (w *lockedBuffer) Reset() {
 	w.b.Reset()
 }
 
-func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
-const ephemeralPortAttempts = 10
-
-func freePort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release port: %v", err)
-	}
-	return port
-}
-
 // startHeadlessRuntimeOnFreePort starts a runtime on an ephemeral port and
 // retries the release/bind race a bounded number of times before failing.
 func startHeadlessRuntimeOnFreePort(t *testing.T, stderr io.Writer, configure func(*headlessRuntime)) (*headlessRuntime, int, time.Duration) {
 	t.Helper()
-	var lastErr error
-	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
-		port := freePort(t)
-		rt := newHeadlessRuntime(headlessOptions{listenPort: port}, stderr)
+	var rt *headlessRuntime
+	var elapsed time.Duration
+	port := testutil.RetryFreeLoopbackPort(t, "headless runtime failed to bind", testutil.EphemeralPortAttempts, func(port int) error {
+		candidate := newHeadlessRuntime(headlessOptions{listenPort: port}, stderr)
 		if configure != nil {
-			configure(rt)
+			configure(candidate)
 		}
 		started := time.Now()
-		if err := rt.start(); err != nil {
-			lastErr = err
-			rt.close()
-			continue
+		if err := candidate.start(); err != nil {
+			candidate.close()
+			return err
 		}
-		elapsed := time.Since(started)
-		t.Cleanup(rt.close)
-		return rt, port, elapsed
-	}
-	t.Fatalf("headless runtime failed to bind after %d attempts: %v", ephemeralPortAttempts, lastErr)
-	return nil, 0, 0
+		elapsed = time.Since(started)
+		rt = candidate
+		return nil
+	})
+	t.Cleanup(rt.close)
+	return rt, port, elapsed
 }
 
 type headlessPipeRun struct {
@@ -113,9 +86,9 @@ func startRunHeadlessPipe(t *testing.T, stderr *lockedBuffer, argsFor func(port 
 	t.Helper()
 	var last string
 attempts:
-	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+	for attempt := 0; attempt < testutil.EphemeralPortAttempts; attempt++ {
 		stderr.Reset()
-		port := freePort(t)
+		port := testutil.FreeLoopbackPort(t)
 		pr, pw := io.Pipe()
 		codeCh := make(chan int, 1)
 		go func() {
@@ -146,7 +119,7 @@ attempts:
 			time.Sleep(2 * time.Millisecond)
 		}
 	}
-	t.Fatalf("runHeadless failed to start after %d attempts: %s", ephemeralPortAttempts, last)
+	t.Fatalf("runHeadless failed to start after %d attempts: %s", testutil.EphemeralPortAttempts, last)
 	return headlessPipeRun{}
 }
 
@@ -262,7 +235,7 @@ func TestHeadlessRuntimeLogsStatsEveryInterval(t *testing.T) {
 	if defaultInterval != 60*time.Second {
 		t.Fatalf("default stats interval = %s, want 60s", defaultInterval)
 	}
-	waitFor(t, "periodic stats", 2*time.Second, func() bool {
+	testutil.WaitFor(t, "periodic stats", 2*time.Second, func() bool {
 		return strings.Count(stderr.String(), "stats: proxy ") >= 2
 	})
 	out := stderr.String()
@@ -342,9 +315,9 @@ func TestFormatHeadlessStatsIncludesAllCounters(t *testing.T) {
 
 func TestHeadlessInvalidFlagsFailBeforeBinding(t *testing.T) {
 	var stderr lockedBuffer
-	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+	for attempt := 0; attempt < testutil.EphemeralPortAttempts; attempt++ {
 		stderr.Reset()
-		port := freePort(t)
+		port := testutil.FreeLoopbackPort(t)
 		code := runHeadless([]string{"--listen-port", strconv.Itoa(port), "--overrides", `{"bad":1}`}, strings.NewReader(""), &stderr)
 		if code == 0 {
 			t.Fatalf("invalid flags exit code = 0, stderr=%s", stderr.String())
@@ -357,8 +330,8 @@ func TestHeadlessInvalidFlagsFailBeforeBinding(t *testing.T) {
 			ln.Close()
 			return
 		}
-		if attempt == ephemeralPortAttempts-1 {
-			t.Fatalf("invalid flags bound the listener after %d attempts: %v", ephemeralPortAttempts, err)
+		if attempt == testutil.EphemeralPortAttempts-1 {
+			t.Fatalf("invalid flags bound the listener after %d attempts: %v", testutil.EphemeralPortAttempts, err)
 		}
 	}
 }
@@ -403,7 +376,7 @@ func TestHeadlessRuntimeStartsWithoutBlockingOnDNSWarning(t *testing.T) {
 		t.Fatalf("start blocked on DNS diagnostic for %s", elapsed)
 	}
 	addr := "127.0.0.1:" + strconv.Itoa(port)
-	waitFor(t, "listener", 2*time.Second, func() bool {
+	testutil.WaitFor(t, "listener", 2*time.Second, func() bool {
 		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
 		if err == nil {
 			conn.Close()
@@ -411,7 +384,7 @@ func TestHeadlessRuntimeStartsWithoutBlockingOnDNSWarning(t *testing.T) {
 		}
 		return false
 	})
-	waitFor(t, "listening log", 2*time.Second, func() bool {
+	testutil.WaitFor(t, "listening log", 2*time.Second, func() bool {
 		return strings.Contains(stderr.String(), "listening on")
 	})
 
@@ -420,7 +393,7 @@ func TestHeadlessRuntimeStartsWithoutBlockingOnDNSWarning(t *testing.T) {
 		t.Fatalf("dial active connection: %v", err)
 	}
 	closeGate()
-	waitFor(t, "DNS warning", 2*time.Second, func() bool {
+	testutil.WaitFor(t, "DNS warning", 2*time.Second, func() bool {
 		out := stderr.String()
 		return strings.Contains(out, "DNS filter diagnostic") &&
 			strings.Contains(out, "lookup blocked by resolver") &&
@@ -530,7 +503,7 @@ func TestRunHeadlessStdinEOFExitsZeroAndReleasesListener(t *testing.T) {
 		}
 	})
 	addr := "127.0.0.1:" + strconv.Itoa(run.port)
-	waitFor(t, "listening log", 2*time.Second, func() bool {
+	testutil.WaitFor(t, "listening log", 2*time.Second, func() bool {
 		return strings.Contains(stderr.String(), "listening on")
 	})
 	conn, err := net.DialTimeout("tcp", addr, time.Second)
@@ -563,9 +536,9 @@ func TestRunHeadlessStdinEOFExitsZeroAndReleasesListener(t *testing.T) {
 func TestRunHeadlessAlreadyClosedStdinExitsZero(t *testing.T) {
 	var stderr lockedBuffer
 	var port, code int
-	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+	for attempt := 0; attempt < testutil.EphemeralPortAttempts; attempt++ {
 		stderr.Reset()
-		port = freePort(t)
+		port = testutil.FreeLoopbackPort(t)
 		code = runHeadless([]string{
 			"--listen-port", strconv.Itoa(port),
 			"--watch-stdin",
@@ -573,8 +546,8 @@ func TestRunHeadlessAlreadyClosedStdinExitsZero(t *testing.T) {
 		if code == 0 && strings.Contains(stderr.String(), "listening on") {
 			break
 		}
-		if attempt == ephemeralPortAttempts-1 {
-			t.Fatalf("already-closed stdin failed after %d attempts: exit code = %d, stderr=%s", ephemeralPortAttempts, code, stderr.String())
+		if attempt == testutil.EphemeralPortAttempts-1 {
+			t.Fatalf("already-closed stdin failed after %d attempts: exit code = %d, stderr=%s", testutil.EphemeralPortAttempts, code, stderr.String())
 		}
 	}
 	if ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port)); err != nil {
@@ -589,8 +562,8 @@ func TestRunHeadlessSIGTERMExitsZeroAndReleasesListener(t *testing.T) {
 		t.Skip("SIGTERM is not supported on Windows")
 	}
 	var lastErr error
-	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
-		port := freePort(t)
+	for attempt := 0; attempt < testutil.EphemeralPortAttempts; attempt++ {
+		port := testutil.FreeLoopbackPort(t)
 		ready, err := tryHeadlessSIGTERMHelper(t, port)
 		if !ready {
 			lastErr = err
@@ -607,7 +580,7 @@ func TestRunHeadlessSIGTERMExitsZeroAndReleasesListener(t *testing.T) {
 		}
 		return
 	}
-	t.Fatalf("SIGTERM helper failed to start after %d attempts: %v", ephemeralPortAttempts, lastErr)
+	t.Fatalf("SIGTERM helper failed to start after %d attempts: %v", testutil.EphemeralPortAttempts, lastErr)
 }
 
 func tryHeadlessSIGTERMHelper(t *testing.T, port int) (ready bool, err error) {
@@ -688,9 +661,9 @@ func TestRunHeadlessCreatesNoDesktopFiles(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", dir)
 	var stderr lockedBuffer
 	var code int
-	for attempt := 0; attempt < ephemeralPortAttempts; attempt++ {
+	for attempt := 0; attempt < testutil.EphemeralPortAttempts; attempt++ {
 		stderr.Reset()
-		port := freePort(t)
+		port := testutil.FreeLoopbackPort(t)
 		code = runHeadless([]string{
 			"--listen-port", strconv.Itoa(port),
 			"--watch-stdin",
@@ -698,8 +671,8 @@ func TestRunHeadlessCreatesNoDesktopFiles(t *testing.T) {
 		if code == 0 {
 			break
 		}
-		if attempt == ephemeralPortAttempts-1 {
-			t.Fatalf("headless exit code = %d after %d attempts, stderr=%s", code, ephemeralPortAttempts, stderr.String())
+		if attempt == testutil.EphemeralPortAttempts-1 {
+			t.Fatalf("headless exit code = %d after %d attempts, stderr=%s", code, testutil.EphemeralPortAttempts, stderr.String())
 		}
 	}
 	entries, err := os.ReadDir(dir)

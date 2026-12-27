@@ -14,6 +14,7 @@ import (
 
 	"mc-gost/internal/config"
 	"mc-gost/internal/mcproto"
+	"mc-gost/internal/testutil"
 )
 
 func waitTunnel(t *testing.T, tun *fakeTunnels) net.Conn {
@@ -89,9 +90,9 @@ func TestStatusReplaysHandshakeAndRequestExactly(t *testing.T) {
 	client := dialServer(t, s)
 	defer client.Close()
 
-	handshake := handshakeBytes("mc.example.com", 778, 1)
-	request := statusRequestBytes()
-	marker := frameBytes([]byte{0x01, 9, 8, 7, 6, 5, 4, 3, 2})
+	handshake := testutil.Handshake("mc.example.com", 778, 1)
+	request := testutil.StatusRequest()
+	marker := testutil.Frame([]byte{0x01, 9, 8, 7, 6, 5, 4, 3, 2})
 	all := append(append(append([]byte{}, handshake...), request...), marker...)
 	if _, err := client.Write(all); err != nil {
 		t.Fatal(err)
@@ -117,7 +118,7 @@ func TestFragmentedWritesReplayExactly(t *testing.T) {
 		{
 			name:  "status",
 			state: 1,
-			tail:  append(statusRequestBytes(), marker...),
+			tail:  append(testutil.StatusRequest(), marker...),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,7 +130,7 @@ func TestFragmentedWritesReplayExactly(t *testing.T) {
 			client := dialServer(t, s)
 			defer client.Close()
 
-			handshake := handshakeBytes("mc.example.com", 778, tc.state)
+			handshake := testutil.Handshake("mc.example.com", 778, tc.state)
 			all := append(append([]byte{}, handshake...), tc.tail...)
 			writeFragmented(t, client, all)
 
@@ -149,7 +150,7 @@ func TestTransferReplaysHandshakeExactly(t *testing.T) {
 	client := dialServer(t, s)
 	defer client.Close()
 
-	handshake := handshakeBytes("mc.example.com", 778, 3)
+	handshake := testutil.Handshake("mc.example.com", 778, 3)
 	marker := []byte("after-transfer-handshake")
 	all := append(append([]byte{}, handshake...), marker...)
 	if _, err := client.Write(all); err != nil {
@@ -171,7 +172,7 @@ func Test254ByteFE01ModernHandshakeReplay(t *testing.T) {
 		tail  []byte
 	}{
 		{name: "login", state: 2, tail: []byte("after-fe01-login")},
-		{name: "status", state: 1, tail: append(statusRequestBytes(), []byte("after-fe01-status")...)},
+		{name: "status", state: 1, tail: append(testutil.StatusRequest(), []byte("after-fe01-status")...)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig()
@@ -182,7 +183,7 @@ func Test254ByteFE01ModernHandshakeReplay(t *testing.T) {
 			client := dialServer(t, s)
 			defer client.Close()
 
-			handshake := handshakeBytes(host, 763, tc.state)
+			handshake := testutil.Handshake(host, 763, tc.state)
 			if len(handshake) != 256 || handshake[0] != 0xfe || handshake[1] != 0x01 || handshake[2] != 0x00 {
 				t.Fatalf("FE 01 fixture is %d bytes with prefix %x", len(handshake), handshake[:3])
 			}
@@ -234,7 +235,7 @@ func TestStatusRequestFrameFailures(t *testing.T) {
 		{name: "zero frame length", data: []byte{0x00}},
 		{name: "negative frame length", data: mcproto.AppendVarInt(nil, -1)},
 		{name: "frame length varint too long", data: []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0x00}},
-		{name: "frame length above limit", data: frameBytes(make([]byte, maxStatusRequestPayload+1))},
+		{name: "frame length above limit", data: testutil.Frame(make([]byte, maxStatusRequestPayload+1))},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -243,7 +244,7 @@ func TestStatusRequestFrameFailures(t *testing.T) {
 			client := dialServer(t, s)
 			defer client.Close()
 
-			data := append(append([]byte{}, handshakeBytes("mc.example.com", 778, 1)...), tc.data...)
+			data := append(append([]byte{}, testutil.Handshake("mc.example.com", 778, 1)...), tc.data...)
 			if _, err := client.Write(data); err != nil {
 				t.Fatal(err)
 			}
@@ -314,19 +315,19 @@ func TestSyntheticStatusAndPongNotForwarded(t *testing.T) {
 	defer client.Close()
 	br := bufio.NewReader(client)
 
-	pingPayload := []byte{0x01, 1, 2, 3, 4, 5, 6, 7, 8}
+	pingPayload := testutil.PingPayload()
 	// Handshake, status request, and ping arrive in one write so the ping is
 	// already buffered when the synthetic response is sent.
-	preamble := append(append(handshakeBytes("mc.example.com", 778, 1), statusRequestBytes()...), frameBytes(pingPayload)...)
+	preamble := append(append(testutil.Handshake("mc.example.com", 778, 1), testutil.StatusRequest()...), testutil.Frame(pingPayload)...)
 	if _, err := client.Write(preamble); err != nil {
 		t.Fatal(err)
 	}
 
-	status := readTestPacket(t, br)
+	status := testutil.ReadFrame(t, br, 1<<16)
 	if len(status) == 0 || status[0] != 0x00 {
 		t.Fatalf("synthetic status payload = %x", status)
 	}
-	pong := readTestPacket(t, br)
+	pong := testutil.ReadFrame(t, br, 1<<16)
 	if !bytes.Equal(pong, pingPayload) {
 		t.Fatalf("synthetic pong = %x, want %x", pong, pingPayload)
 	}
@@ -373,7 +374,7 @@ func (c *shortWriteConn) Write(p []byte) (int, error) {
 func TestTunnelReplayHandlesShortWrites(t *testing.T) {
 	cfg := testConfig()
 	disc := &fakeDiscovery{cached: &cfg}
-	handshake := handshakeBytes("mc.example.com", 763, 2)
+	handshake := testutil.Handshake("mc.example.com", 763, 2)
 	marker := []byte("after-short-write-replay")
 	all := append(append([]byte{}, handshake...), marker...)
 
@@ -423,7 +424,7 @@ func (c *failAfterConn) Write(p []byte) (int, error) {
 func TestTunnelReplayWriteErrorClosesConnection(t *testing.T) {
 	cfg := testConfig()
 	disc := &fakeDiscovery{cached: &cfg}
-	handshake := handshakeBytes("mc.example.com", 763, 2)
+	handshake := testutil.Handshake("mc.example.com", 763, 2)
 	marker := []byte("never-forwarded")
 	all := append(append([]byte{}, handshake...), marker...)
 

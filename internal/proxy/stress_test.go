@@ -11,34 +11,20 @@ import (
 	"time"
 
 	"mc-gost/internal/logging"
+	"mc-gost/internal/testutil"
 )
 
 func testLogger() *logging.Logger {
 	return logging.New(logging.NewRing(200), nil)
 }
 
-func freeLoopbackAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return addr
-}
-
 func waitForGoroutineLimit(limit int, timeout time.Duration) int {
-	deadline := time.Now().Add(timeout)
-	for {
-		n := runtime.NumGoroutine()
-		if n <= limit || time.Now().After(deadline) {
-			return n
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	var n int
+	testutil.Poll(timeout, func() bool {
+		n = runtime.NumGoroutine()
+		return n <= limit
+	})
+	return n
 }
 
 func TestConcurrentAcceptsAndClose(t *testing.T) {
@@ -111,7 +97,7 @@ func TestConcurrentAcceptsAndClose(t *testing.T) {
 			c.Close()
 			t.Fatalf("round %d: listener still accepting after close", round)
 		}
-		waitFor(t, func() bool { return s.Stats().Active == 0 })
+		testutil.WaitFor(t, "active connections to finish", time.Second, func() bool { return s.Stats().Active == 0 })
 	}
 }
 
@@ -124,13 +110,13 @@ func TestRebindAndRetryListenWithActiveConnections(t *testing.T) {
 
 	client := dialServer(t, s)
 	defer client.Close()
-	handshake := handshakeBytes("mc.example.com", 763, 2)
+	handshake := testutil.Handshake("mc.example.com", 763, 2)
 	if _, err := client.Write(handshake); err != nil {
 		t.Fatal(err)
 	}
 	upstream := waitTunnel(t, tun)
 	readExact(t, upstream, handshake)
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "connected stats", time.Second, func() bool {
 		st := s.Stats()
 		return st.Active == 1 && st.Connected == 1
 	})
@@ -146,7 +132,7 @@ func TestRebindAndRetryListenWithActiveConnections(t *testing.T) {
 	}
 	readExact(t, upstream, []byte("before-rebind"))
 
-	newAddr := freeLoopbackAddr(t)
+	newAddr := testutil.FreeLoopbackAddr(t)
 	if err := s.Rebind(newAddr); err != nil {
 		t.Fatalf("Rebind: %v", err)
 	}
@@ -172,7 +158,7 @@ func TestRebindAndRetryListenWithActiveConnections(t *testing.T) {
 	}
 	upstream2 := waitTunnel(t, tun)
 	readExact(t, upstream2, handshake)
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "two connected stats", time.Second, func() bool {
 		st := s.Stats()
 		return st.Active == 2 && st.Connected == 2
 	})
@@ -360,16 +346,16 @@ func TestSnapshotStatePrecedenceAndTruncation(t *testing.T) {
 
 	client := dialServer(t, s)
 	defer client.Close()
-	waitFor(t, func() bool { return s.Stats().Active == 1 })
+	testutil.WaitFor(t, "active connection", time.Second, func() bool { return s.Stats().Active == 1 })
 	if snap := s.Snapshot(); snap.State != "Connecting" || snap.Active != 1 {
 		t.Fatalf("connecting snapshot = %+v", snap)
 	}
 
-	if _, err := client.Write(handshakeBytes("mc.example.com", 763, 2)); err != nil {
+	if _, err := client.Write(testutil.Handshake("mc.example.com", 763, 2)); err != nil {
 		t.Fatal(err)
 	}
 	_ = waitTunnel(t, tun)
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "connected stats", time.Second, func() bool {
 		st := s.Stats()
 		return st.Active == 1 && st.Connected == 1
 	})
@@ -400,11 +386,11 @@ func TestSnapshotConsistencyDuringLifecycle(t *testing.T) {
 
 	client := dialServer(t, s)
 	defer client.Close()
-	if _, err := client.Write(handshakeBytes("mc.example.com", 763, 2)); err != nil {
+	if _, err := client.Write(testutil.Handshake("mc.example.com", 763, 2)); err != nil {
 		t.Fatal(err)
 	}
 	_ = waitTunnel(t, tun)
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "connected stats", time.Second, func() bool {
 		st := s.Stats()
 		return st.Active == 1 && st.Connected == 1
 	})
@@ -492,7 +478,7 @@ func TestSnapshotConsistencyDuringLifecycle(t *testing.T) {
 	if snap := s.Snapshot(); snap.State != "Stopped" || snap.Listening != "" {
 		t.Fatalf("snapshot after Close = %+v", snap)
 	}
-	waitFor(t, func() bool { return s.Stats().Active == 0 })
+	testutil.WaitFor(t, "active connections to finish", time.Second, func() bool { return s.Stats().Active == 0 })
 }
 
 func TestLifecycleOperationsAfterClose(t *testing.T) {
@@ -587,7 +573,7 @@ func TestNoGoroutineGrowthAfterAbortedAndClosedConnections(t *testing.T) {
 	}
 	_, _ = warm.Write([]byte{0x05})
 	_ = warm.Close()
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "warm-up connection cleanup", time.Second, func() bool {
 		st := s.Stats()
 		return st.Total == 1 && st.Active == 0
 	})
@@ -607,7 +593,7 @@ func TestNoGoroutineGrowthAfterAbortedAndClosedConnections(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := c.Write(handshakeBytes("mc.example.com", 763, 2)); err != nil {
+		if _, err := c.Write(testutil.Handshake("mc.example.com", 763, 2)); err != nil {
 			c.Close()
 			t.Fatal(err)
 		}
@@ -621,7 +607,7 @@ func TestNoGoroutineGrowthAfterAbortedAndClosedConnections(t *testing.T) {
 		_ = c.Close()
 		_ = up.Close()
 	}
-	waitFor(t, func() bool {
+	testutil.WaitFor(t, "all connections to close", time.Second, func() bool {
 		st := s.Stats()
 		return st.Total == 61 && st.Active == 0 && st.Connected == 0
 	})
