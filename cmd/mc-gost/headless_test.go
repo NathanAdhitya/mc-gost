@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"mc-gost/internal/config"
+	"mc-gost/internal/gosttunnel"
+	"mc-gost/internal/proxy"
 	"mc-gost/internal/security"
 )
 
@@ -130,6 +132,94 @@ func TestParseHeadlessArgsRejectsInvalid(t *testing.T) {
 				t.Fatalf("accepted invalid args %q: %+v", tc.args, opts)
 			}
 		})
+	}
+}
+
+func TestHeadlessRuntimeLogsStatsEveryInterval(t *testing.T) {
+	port := freePort(t)
+	var stderr lockedBuffer
+	rt := newHeadlessRuntime(headlessOptions{listenPort: port}, &stderr)
+	if rt.statsInterval != 60*time.Second {
+		t.Fatalf("default stats interval = %s, want 60s", rt.statsInterval)
+	}
+	rt.dnsCheck = func(context.Context) security.DNSResult { return security.DNSResult{OK: true} }
+	rt.statsInterval = 20 * time.Millisecond
+	if err := rt.start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	waitFor(t, "periodic stats", 2*time.Second, func() bool {
+		return strings.Count(stderr.String(), "stats: proxy ") >= 2
+	})
+	out := stderr.String()
+	for _, want := range []string{"proxy active=", "tunnel streams=", "kcp bytes_sent="} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stats log missing %q: %s", want, out)
+		}
+	}
+	rt.close()
+	count := strings.Count(stderr.String(), "stats: proxy ")
+	time.Sleep(3 * rt.statsInterval)
+	if got := strings.Count(stderr.String(), "stats: proxy "); got != count {
+		t.Errorf("stats kept logging after close: before=%d after=%d", count, got)
+	}
+}
+
+func TestFormatHeadlessStatsIncludesAllCounters(t *testing.T) {
+	p := proxy.Stats{Active: 1, Connected: 2, Total: 3, Status: 4, Login: 5}
+	tr := gosttunnel.Stats{
+		Generations:      6,
+		Healthy:          7,
+		Opening:          8,
+		Tainted:          9,
+		ActiveStreams:    10,
+		TotalStreams:     11,
+		TotalGenerations: 12,
+		Taints:           13,
+		DialAttempts:     14,
+		DialFailures:     15,
+		LastDialMs:       16.5,
+		AvgDialMs:        17.25,
+		UpBytes:          18,
+		DownBytes:        19,
+		KCP: gosttunnel.KCPStats{
+			BytesSent:        20,
+			BytesReceived:    21,
+			InBytes:          22,
+			OutBytes:         23,
+			InPkts:           24,
+			OutPkts:          25,
+			InSegs:           26,
+			OutSegs:          27,
+			RetransSegs:      28,
+			FastRetransSegs:  29,
+			EarlyRetransSegs: 30,
+			LostSegs:         31,
+			RepeatSegs:       32,
+			FECRecovered:     33,
+			FECErrs:          34,
+			CurrEstab:        35,
+			ActiveOpens:      36,
+			InErrs:           37,
+			KCPInErrors:      38,
+			InCsumErrors:     39,
+		},
+	}
+
+	got := formatHeadlessStats(p, tr)
+	for _, want := range []string{
+		"proxy active=1 connected=2 total=3 status=4 login=5",
+		"tunnel streams=10 total_streams=11 generations=6 healthy=7 opening=8 tainted=9",
+		"total_generations=12 taints=13 dial_attempts=14 dial_failures=15",
+		"last_dial_ms=16.50 avg_dial_ms=17.25 up_bytes=18 down_bytes=19",
+		"kcp bytes_sent=20 bytes_received=21 in_bytes=22 out_bytes=23",
+		"in_pkts=24 out_pkts=25 in_segs=26 out_segs=27 retrans_segs=28",
+		"fast_retrans_segs=29 early_retrans_segs=30 lost_segs=31 repeat_segs=32",
+		"fec_recovered=33 fec_errs=34 curr_estab=35 active_opens=36",
+		"in_errs=37 kcp_in_errors=38 in_csum_errors=39",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stats missing %q: %s", want, got)
+		}
 	}
 }
 

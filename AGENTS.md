@@ -81,7 +81,9 @@ security code.
 8. **Variant ownership and mod launcher:**
    - **Headless** has no Wails, embedded frontend, HTTP server, browser UI,
      token, or settings file. It logs to stderr and is configured only by
-     flags: `--listen-port`, `--overrides <json>`, and `--watch-stdin`.
+     flags: `--listen-port`, `--overrides <json>`, and `--watch-stdin`. It logs
+     a one-line snapshot of proxy connection, tunnel/session, and KCP counters
+     every 60 seconds.
    - When launched by the mod, `config/mc-gost.properties` is the source of
      truth for headless overrides and listen port. The mod passes them as
      flags. Blank override values mean "use the server value".
@@ -261,7 +263,9 @@ fallback. The mod captures stdout/stderr through pipes.
   Follow only HTTPS redirects (no HTTP downgrade), bound time/download size,
   verify SHA-256 before installing, write via temp file + atomic move, set
   POSIX owner-execute, and cache by tag + checksum so running binaries are never
-  overwritten. Use a `FileChannel` lock for concurrent launches.
+  overwritten. Use a `FileChannel` lock for concurrent launches. Log download
+  progress every 10 seconds or every 10% (whichever comes first); if the total
+  size is unknown, log downloaded bytes every 10 seconds.
 - Keep stdin open on the child with `--watch-stdin`; forward merged
   stdout/stderr to SLF4J. On shutdown, close stdin, wait at most 5 seconds, then
   `destroy()` and `destroyForcibly()`. Do not log packet payloads or config

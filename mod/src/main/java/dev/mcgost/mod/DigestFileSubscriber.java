@@ -10,6 +10,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
@@ -30,6 +31,7 @@ final class DigestFileSubscriber implements HttpResponse.BodySubscriber<DigestFi
     private final Path destination;
     private final long maxBytes;
     private final long contentLength;
+    private final DownloadProgress progress;
     private final MessageDigest digest;
     private final CompletableFuture<Result> body = new CompletableFuture<>();
     private final byte[] buffer = new byte[BUFFER_SIZE];
@@ -39,10 +41,12 @@ final class DigestFileSubscriber implements HttpResponse.BodySubscriber<DigestFi
     private long count;
     private boolean finished;
 
-    DigestFileSubscriber(Path destination, long maxBytes, long contentLength) {
+    DigestFileSubscriber(
+            Path destination, long maxBytes, long contentLength, DownloadProgress progress) {
         this.destination = destination;
         this.maxBytes = maxBytes;
         this.contentLength = contentLength;
+        this.progress = Objects.requireNonNull(progress, "progress");
         try {
             this.digest = MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
@@ -104,6 +108,11 @@ final class DigestFileSubscriber implements HttpResponse.BodySubscriber<DigestFi
                     digest.update(buffer, 0, n);
                     count += n;
                 }
+            }
+            try {
+                progress.update(count, contentLength);
+            } catch (Throwable ignored) {
+                // Progress reporting must not fail the download.
             }
             subscription.request(1);
         } catch (Throwable t) {

@@ -31,8 +31,8 @@ universal Fabric/NeoForge mod (that launches the headless binary for you).
    blank KCP overrides.
 3. The mod downloads the matching headless binary from the pinned GitHub
    Release, verifies its embedded SHA-256 checksum, installs it in your user
-   cache, and starts it. Logs are forwarded to
-   Minecraft's log.
+   cache, and starts it. The download logs progress every 10 seconds or every
+   10%, whichever comes first. Logs are forwarded to Minecraft's log.
 4. Edit `config/mc-gost.properties` and restart Minecraft to change the listen
    port or KCP overrides. Blank override values use the server's values.
    `enabled=false` disables the mod.
@@ -71,6 +71,8 @@ mc-gost-headless-linux-amd64 \
 - `--watch-stdin` exits when stdin reaches EOF or a read error. The mod keeps
   the child's stdin pipe open and relies on this to stop the proxy when
   Minecraft exits. Without it, stop the process with SIGINT/SIGTERM.
+- Every 60 seconds the headless process logs a one-line `stats:` snapshot with
+  proxy connection, tunnel/session, and KCP counters to stderr.
 - On Windows headless builds use the GUI subsystem, so manual runs must be
   launched from cmd/PowerShell with stderr redirected to capture logs. There is
   no console-subsystem build or log-file fallback.

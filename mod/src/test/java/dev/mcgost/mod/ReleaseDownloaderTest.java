@@ -46,6 +46,36 @@ class ReleaseDownloaderTest {
     }
 
     @Test
+    void forwardsProgressFromFinalResponse() throws Exception {
+        List<String> progress = new CopyOnWriteArrayList<>();
+        HttpFetcher fetcher = new HttpFetcher() {
+            @Override
+            public FetchResponse fetch(URI url, Path destination, long maxBytes, Duration timeout) {
+                throw new AssertionError("expected progress-aware fetch");
+            }
+
+            @Override
+            public FetchResponse fetch(
+                    URI url, Path destination, long maxBytes, Duration timeout, DownloadProgress callback) {
+                callback.update(5, 10);
+                callback.update(10, 10);
+                return new FetchResponse(200, null, 10, DIGEST);
+            }
+        };
+        ReleaseDownloader downloader = new ReleaseDownloader(fetcher, DownloadUrlPolicy.githubOnly());
+
+        DownloadResult result = downloader.download(
+                START,
+                tempDir.resolve("out"),
+                1024,
+                Duration.ofSeconds(5),
+                (downloaded, total) -> progress.add(downloaded + "/" + total));
+
+        assertEquals(10, result.size());
+        assertEquals(List.of("5/10", "10/10"), progress);
+    }
+
+    @Test
     void succeedsWithVerifiedDigest() throws Exception {
         ReleaseDownloader downloader = new ReleaseDownloader(
                 (url, destination, maxBytes, timeout) -> new FetchResponse(200, null, 123, DIGEST),

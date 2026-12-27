@@ -1042,6 +1042,7 @@ operator's responsibility.
 | Status pings | 1/s burst 3 per domain; 50/s global |
 | Synthetic status JSON | 4 KiB |
 | Startup DNS-filter diagnostic | 2 s, warning only |
+| Headless stats log interval | 60 s |
 | Config cache | 256 entries, 60 s |
 | Negative cache | 15 s |
 | Tunnel cache | 8 entries, 10 min idle |
@@ -1070,6 +1071,9 @@ operator's responsibility.
   downgrade, enforces timeouts and the size cap, verifies SHA-256 in a single
   streaming pass, writes a temporary file, and only then installs it. POSIX
   binaries get owner-execute permission. No unverified file is executed.
+- During a binary download, the mod logs progress every 10 seconds or every 10%
+  of the declared Content-Length, whichever comes first. When the total size is
+  unknown, it logs downloaded bytes every 10 seconds.
 - The cache lives under the OS user cache directory, keyed by release tag and
   checksum so an upgrade does not overwrite a running executable. A
   `FileChannel` lock serializes downloads across concurrent launches.
@@ -1158,7 +1162,9 @@ Keep it simple:
 - Invalid flags, malformed override JSON, unknown override keys, and invalid
   ports fail before binding, log a clear error, and exit nonzero.
 - Logs go to stderr with the existing redaction. There is no log ring or log
-  file in this variant.
+  file in this variant. Every 60 seconds it logs a one-line `stats:` snapshot
+  with proxy connection counters, tunnel/session counters, and KCP counters;
+  it includes no endpoints, keys, or payloads.
 - Windows headless is built with `-H windowsgui` like desktop, so it never
   creates a console window under `javaw.exe`. Manual runs are supported only
   from cmd/PowerShell (redirect stdout/stderr to capture logs); there is no
@@ -1276,6 +1282,9 @@ Headless:
 - Invalid flags, malformed override JSON, unknown override keys, and invalid
   ports fail before the listener is bound.
 - Listen-port conflict logs a clear error and exits nonzero.
+- Periodic stats: every 60 seconds the headless runtime logs a single line
+  containing proxy connection counters, tunnel/session counters, and KCP
+  counters; logging stops cleanly on shutdown.
 - Stdin watcher unit test: EOF and read error request shutdown; a context
   cancellation does not require further reads.
 - Integration: start the built headless binary with a pipe on stdin, confirm
@@ -1297,7 +1306,8 @@ Mod launcher (plain JUnit, no Minecraft):
 - The mod never requests or accepts a desktop binary asset name.
 - Installer: cache hit, missing download, lock serialization, temporary file,
   checksum match, checksum mismatch (never installed or executed), size cap,
-  timeout, HTTP/downgrade rejection, POSIX execute bit.
+  timeout, HTTP/downgrade rejection, POSIX execute bit, and progress logging
+  every 10% or 10 seconds (whichever comes first), including unknown size.
 - Fail-cleanly tests inject failures at each stage and assert no `Throwable`
   escapes the entrypoint/bootstrap or worker and no process is started.
 - Supervisor test with a fake child: stdout/stderr lines forwarded, stdin stays

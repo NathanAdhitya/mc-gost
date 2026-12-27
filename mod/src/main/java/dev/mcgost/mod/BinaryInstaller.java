@@ -87,7 +87,12 @@ public final class BinaryInstaller {
                 try {
                     DownloadResult result;
                     try {
-                        result = downloader.download(url, temp, MAX_BINARY_BYTES, DOWNLOAD_TIMEOUT);
+                        result = downloader.download(
+                                url,
+                                temp,
+                                MAX_BINARY_BYTES,
+                                DOWNLOAD_TIMEOUT,
+                                new DownloadProgressReporter(log));
                     } catch (IOException e) {
                         throw new IOException(
                                 "download failed for " + url + " (expected cached binary at " + target + "): "

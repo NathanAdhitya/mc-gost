@@ -307,6 +307,46 @@ class BinaryInstallerTest {
     }
 
     @Test
+    void logsDownloadProgressAtTenPercentSteps() throws Exception {
+        byte[] data = new byte[100];
+        String sha = sha256(data);
+        BuildManifest manifest = manifest("v1.2.3", sha);
+        TestLog log = new TestLog();
+        Path cache = tempDir.resolve("cache");
+        BinaryDownloader downloader = new BinaryDownloader() {
+            @Override
+            public DownloadResult download(URI source, Path destination, long maxBytes, Duration timeout) {
+                throw new AssertionError("expected progress-aware download");
+            }
+
+            @Override
+            public DownloadResult download(
+                    URI source,
+                    Path destination,
+                    long maxBytes,
+                    Duration timeout,
+                    DownloadProgress progress)
+                    throws IOException {
+                Files.write(destination, data);
+                for (int percent = 10; percent <= 100; percent += 10) {
+                    progress.update(data.length * percent / 100L, data.length);
+                }
+                return new DownloadResult(data.length, sha);
+            }
+        };
+
+        new BinaryInstaller(downloader, log).install(manifest, LINUX, cache);
+
+        List<String> progressLogs =
+                log.infos.stream().filter(message -> message.contains("download progress")).toList();
+        assertEquals(10, progressLogs.size());
+        for (int index = 0; index < progressLogs.size(); index++) {
+            int percent = (index + 1) * 10;
+            assertTrue(progressLogs.get(index).contains(percent + "%"), progressLogs.get(index));
+        }
+    }
+
+    @Test
     void logsVerifiedCacheHitWithoutDownloading() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
         String sha = sha256(data);

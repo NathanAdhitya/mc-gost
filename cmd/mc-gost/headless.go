@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"mc-gost/internal/config"
 	"mc-gost/internal/discovery"
@@ -69,14 +70,18 @@ func parseHeadlessArgs(args []string) (headlessOptions, error) {
 	return opts, nil
 }
 
+const headlessStatsInterval = 60 * time.Second
+
 type headlessRuntime struct {
-	log       *logging.Logger
-	tunnels   *gosttunnel.Manager
-	proxy     *proxy.Server
-	ctx       context.Context
-	cancel    context.CancelFunc
-	dnsCheck  func(context.Context) security.DNSResult
-	closeOnce sync.Once
+	log           *logging.Logger
+	tunnels       *gosttunnel.Manager
+	proxy         *proxy.Server
+	ctx           context.Context
+	cancel        context.CancelFunc
+	dnsCheck      func(context.Context) security.DNSResult
+	statsInterval time.Duration
+	statsWG       sync.WaitGroup
+	closeOnce     sync.Once
 }
 
 func newHeadlessRuntime(opts headlessOptions, stderr io.Writer) *headlessRuntime {
@@ -96,11 +101,12 @@ func newHeadlessRuntime(opts headlessOptions, stderr io.Writer) *headlessRuntime
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	return &headlessRuntime{
-		log:     log,
-		tunnels: tunnels,
-		proxy:   srv,
-		ctx:     ctx,
-		cancel:  cancel,
+		log:           log,
+		tunnels:       tunnels,
+		proxy:         srv,
+		ctx:           ctx,
+		cancel:        cancel,
+		statsInterval: headlessStatsInterval,
 		dnsCheck: func(ctx context.Context) security.DNSResult {
 			return security.CheckDNSFilter(ctx, nil)
 		},
@@ -112,7 +118,51 @@ func (a *headlessRuntime) start() error {
 		return err
 	}
 	go a.checkDNS()
+	a.statsWG.Add(1)
+	go func() {
+		defer a.statsWG.Done()
+		a.logStatsLoop()
+	}()
 	return nil
+}
+
+func (a *headlessRuntime) logStatsLoop() {
+	interval := a.statsInterval
+	if interval <= 0 {
+		interval = headlessStatsInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-ticker.C:
+			a.log.Infof("stats: %s", formatHeadlessStats(a.proxy.Stats(), a.tunnels.Stats()))
+		}
+	}
+}
+
+func formatHeadlessStats(p proxy.Stats, t gosttunnel.Stats) string {
+	k := t.KCP
+	return fmt.Sprintf(
+		"proxy active=%d connected=%d total=%d status=%d login=%d; "+
+			"tunnel streams=%d total_streams=%d generations=%d healthy=%d opening=%d tainted=%d "+
+			"total_generations=%d taints=%d dial_attempts=%d dial_failures=%d "+
+			"last_dial_ms=%.2f avg_dial_ms=%.2f up_bytes=%d down_bytes=%d; "+
+			"kcp bytes_sent=%d bytes_received=%d in_bytes=%d out_bytes=%d in_pkts=%d out_pkts=%d "+
+			"in_segs=%d out_segs=%d retrans_segs=%d fast_retrans_segs=%d early_retrans_segs=%d "+
+			"lost_segs=%d repeat_segs=%d fec_recovered=%d fec_errs=%d curr_estab=%d active_opens=%d "+
+			"in_errs=%d kcp_in_errors=%d in_csum_errors=%d",
+		p.Active, p.Connected, p.Total, p.Status, p.Login,
+		t.ActiveStreams, t.TotalStreams, t.Generations, t.Healthy, t.Opening, t.Tainted,
+		t.TotalGenerations, t.Taints, t.DialAttempts, t.DialFailures,
+		t.LastDialMs, t.AvgDialMs, t.UpBytes, t.DownBytes,
+		k.BytesSent, k.BytesReceived, k.InBytes, k.OutBytes, k.InPkts, k.OutPkts,
+		k.InSegs, k.OutSegs, k.RetransSegs, k.FastRetransSegs, k.EarlyRetransSegs,
+		k.LostSegs, k.RepeatSegs, k.FECRecovered, k.FECErrs, k.CurrEstab, k.ActiveOpens,
+		k.InErrs, k.KCPInErrors, k.InCsumErrors,
+	)
 }
 
 func (a *headlessRuntime) checkDNS() {
@@ -132,6 +182,7 @@ func (a *headlessRuntime) close() {
 		a.cancel()
 		_ = a.proxy.Close()
 		a.tunnels.Close()
+		a.statsWG.Wait()
 		a.log.Close()
 	})
 }

@@ -46,6 +46,14 @@ final class JdkHttpFetcher implements HttpFetcher {
 
     @Override
     public FetchResponse fetch(URI url, Path destination, long maxBytes, Duration timeout) throws IOException {
+        return fetch(url, destination, maxBytes, timeout, DownloadProgress.NONE);
+    }
+
+    @Override
+    public FetchResponse fetch(
+            URI url, Path destination, long maxBytes, Duration timeout, DownloadProgress progress)
+            throws IOException {
+        Objects.requireNonNull(progress, "progress");
         HttpRequest request;
         try {
             request = HttpRequest.newBuilder(url)
@@ -62,7 +70,7 @@ final class JdkHttpFetcher implements HttpFetcher {
                 client.sendAsync(request, info -> {
                     if (info.statusCode() == 200) {
                         long contentLength = info.headers().firstValueAsLong("Content-Length").orElse(-1L);
-                        return new DigestFileSubscriber(destination, maxBytes, contentLength);
+                        return new DigestFileSubscriber(destination, maxBytes, contentLength, progress);
                     }
                     return HttpResponse.BodySubscribers.replacing(null);
                 });

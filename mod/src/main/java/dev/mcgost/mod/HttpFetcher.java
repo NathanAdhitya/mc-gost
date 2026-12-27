@@ -9,4 +9,10 @@ import java.time.Duration;
 @FunctionalInterface
 interface HttpFetcher {
     FetchResponse fetch(URI url, Path destination, long maxBytes, Duration timeout) throws IOException;
+
+    default FetchResponse fetch(
+            URI url, Path destination, long maxBytes, Duration timeout, DownloadProgress progress)
+            throws IOException {
+        return fetch(url, destination, maxBytes, timeout);
+    }
 }

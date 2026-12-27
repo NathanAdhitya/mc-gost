@@ -32,8 +32,18 @@ public final class ReleaseDownloader implements BinaryDownloader {
     @Override
     public DownloadResult download(URI source, Path destination, long maxBytes, Duration timeout)
             throws IOException {
+        return download(source, destination, maxBytes, timeout, DownloadProgress.NONE);
+    }
+
+    @Override
+    public DownloadResult download(
+            URI source, Path destination, long maxBytes, Duration timeout, DownloadProgress progress)
+            throws IOException {
         if (source == null || destination == null) {
             throw new IOException("download source and destination are required");
+        }
+        if (progress == null) {
+            throw new IOException("download progress listener is required");
         }
         if (maxBytes <= 0) {
             throw new IOException("download size limit must be positive");
@@ -50,7 +60,8 @@ public final class ReleaseDownloader implements BinaryDownloader {
             if (remainingNanos <= 0) {
                 throw new IOException("download timed out");
             }
-            FetchResponse response = fetcher.fetch(current, destination, maxBytes, Duration.ofNanos(remainingNanos));
+            FetchResponse response = fetcher.fetch(
+                    current, destination, maxBytes, Duration.ofNanos(remainingNanos), progress);
             if (response == null) {
                 throw new IOException("download returned no response");
             }
