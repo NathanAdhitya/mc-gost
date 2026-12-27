@@ -7,7 +7,7 @@
   "authors": [
     "NathanAdhitya"
   ],
-  "license": "MIT",
+  "license": "BSD-3-Clause",
   "environment": "client",
   "entrypoints": {
     "client": [

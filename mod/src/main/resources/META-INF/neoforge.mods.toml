@@ -1,6 +1,6 @@
 modLoader = "javafml"
 loaderVersion = "[0,)"
-license = "MIT"
+license = "BSD-3-Clause"
 issueTrackerURL = "https://github.com/NathanAdhitya/mc-gost/issues"
 
 [[mods]]
