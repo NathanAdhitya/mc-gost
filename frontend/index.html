@@ -20,6 +20,10 @@
   <div id="notice" class="banner hidden">
     <span id="notice-text"></span>
   </div>
+  <div id="error-banner" class="banner warn hidden" role="alert">
+    <span id="error-banner-text"></span>
+    <button id="error-banner-dismiss" class="small">Dismiss</button>
+  </div>
   <div id="dns-warning" class="banner warn hidden">
     <span id="dns-warning-text"></span>
     <button id="dns-dismiss" class="small">Dismiss</button>
@@ -150,17 +154,20 @@
     <h2>Log</h2>
     <div class="actions">
       <label class="inline"><input type="checkbox" id="autoscroll" checked> Auto-scroll</label>
+      <label class="inline" for="level-filter">Level</label>
       <select id="level-filter">
         <option value="all">All levels</option>
         <option value="info">Info+</option>
         <option value="warn">Warnings</option>
         <option value="error">Errors</option>
       </select>
+      <label class="inline" for="log-text">Text</label>
       <input id="log-text" placeholder="Filter text" size="16">
       <button id="copy-log" class="small">Copy</button>
       <button id="clear-log" class="small">Clear</button>
+      <span id="log-msg" class="muted"></span>
     </div>
-    <pre id="log" class="log" aria-live="polite"></pre>
+    <pre id="log" class="log" aria-label="Log output"></pre>
   </section>
 
   <section>
@@ -171,27 +178,11 @@
         <input id="port" type="number" min="1" max="65535">
       </div>
       <div>
-        <label class="inline"><input type="checkbox" id="start-minimized"> Start minimized</label>
+        <label class="inline"><input type="checkbox" id="start-minimized"> Start minimized <span class="hint">(applies on next launch)</span></label>
       </div>
     </div>
-    <p class="muted">Overrides are clamped. Server-owned values are read-only.</p>
-    <div class="grid overrides">
-      <div><label for="mtu">MTU <span class="hint">576–1500</span></label><input id="mtu" type="number"></div>
-      <div><label for="sndwnd">Send window <span class="hint">64–2048</span></label><input id="sndwnd" type="number"></div>
-      <div><label for="rcvwnd">Receive window <span class="hint">64–2048</span></label><input id="rcvwnd" type="number"></div>
-      <div><label for="nodelay">No delay <span class="hint">0–1</span></label><input id="nodelay" type="number"></div>
-      <div><label for="interval">Interval ms <span class="hint">10–100</span></label><input id="interval" type="number"></div>
-      <div><label for="resend">Resend <span class="hint">0–2</span></label><input id="resend" type="number"></div>
-      <div><label for="nc">No congestion <span class="hint">0–1</span></label><input id="nc" type="number"></div>
-      <div><label for="dscp">DSCP <span class="hint">0–63</span></label><input id="dscp" type="number"></div>
-      <div><label for="acknodelay">ACK no delay</label>
-        <select id="acknodelay">
-          <option value="">server</option>
-          <option value="true">true</option>
-          <option value="false">false</option>
-        </select>
-      </div>
-    </div>
+    <p class="muted">Overrides must stay within the shown ranges. Server-owned values are read-only.</p>
+    <div id="override-fields" class="grid overrides"></div>
     <div class="actions">
       <button id="preset-default">Preset: default</button>
       <button id="preset-lossy">Preset: lossy</button>

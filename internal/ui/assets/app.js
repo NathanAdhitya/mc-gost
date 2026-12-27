@@ -1,23 +1,273 @@
 import { Service } from "./bindings/mc-gost/internal/ui/index.js";
+import {
+  OVERRIDE_FIELDS,
+  PRESETS,
+  collectOverrides as collectOverridesFromValues,
+  formatOverrideValue,
+  overrideControlId,
+} from "./override-schema.js";
+import {
+  counterRate,
+  errorMessage,
+  fmtAge,
+  fmtBytes,
+  fmtCount,
+  fmtMs,
+  fmtRate,
+  fmtRateNumber,
+  formatDoctor,
+  logEntryMatches,
+  niceMax,
+} from "./ui-utils.js";
 
 const $ = (id) => document.getElementById(id);
 const statePill = $("state");
 const logEl = $("log");
-let lastLogID = 0;
-let rendered = new Map();
-let settings = null;
+const LOG_RESET_DEBOUNCE_MS = 200;
 
 function text(node, value) {
   node.textContent = value === undefined || value === null || value === "" ? "—" : String(value);
 }
 
-function showError(prefix, err) {
-  const msg = err && err.message ? err.message : String(err);
-  $("settings-msg").textContent = `${prefix}: ${msg}`;
-  console.error(err);
+// Poll/IPC errors stay visible until recovery, dismissal, or a bounded
+// suppression window; action errors share the banner and auto-clear instead of
+// being written into the save-settings message line.
+const BANNER_SUPPRESS_MS = 30000;
+const bannerErrors = new Map();
+const bannerTimers = new Map();
+const bannerSuppressTimers = new Map();
+const loggedPollErrors = new Map();
+
+function renderErrorBanner() {
+  const banner = $("error-banner");
+  if (bannerErrors.size === 0) {
+    $("error-banner-text").textContent = "";
+    banner.classList.add("hidden");
+    return;
+  }
+  $("error-banner-text").textContent = Array.from(bannerErrors.values()).join(" · ");
+  banner.classList.remove("hidden");
 }
 
-async function refreshStatus() {
+function suppressBannerSource(source) {
+  const existing = bannerSuppressTimers.get(source);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    bannerSuppressTimers.delete(source);
+  }, BANNER_SUPPRESS_MS);
+  bannerSuppressTimers.set(source, timer);
+}
+
+function setBannerError(source, message, autoClearMs = 0) {
+  if (bannerSuppressTimers.has(source)) return;
+  const existingTimer = bannerTimers.get(source);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    bannerTimers.delete(source);
+  }
+  bannerErrors.set(source, message);
+  renderErrorBanner();
+  if (autoClearMs > 0) {
+    const timer = setTimeout(() => {
+      bannerTimers.delete(source);
+      if (bannerErrors.get(source) === message) {
+        bannerErrors.delete(source);
+        renderErrorBanner();
+      }
+    }, autoClearMs);
+    bannerTimers.set(source, timer);
+  }
+}
+
+function clearBannerError(source) {
+  const timer = bannerTimers.get(source);
+  if (timer) {
+    clearTimeout(timer);
+    bannerTimers.delete(source);
+  }
+  loggedPollErrors.delete(source);
+  if (bannerErrors.delete(source)) renderErrorBanner();
+}
+
+function reportPollError(source, err) {
+  const message = `${source}: ${errorMessage(err)}`;
+  if (loggedPollErrors.get(source) !== message) {
+    console.error(source, err);
+    loggedPollErrors.set(source, message);
+  }
+  setBannerError(source, message);
+}
+
+function showActionError(prefix, err) {
+  console.error(prefix, err);
+  setBannerError("action", `${prefix}: ${errorMessage(err)}`, 8000);
+}
+
+function clearActionError() {
+  clearBannerError("action");
+}
+
+$("error-banner-dismiss").onclick = () => {
+  for (const source of Array.from(bannerErrors.keys())) {
+    clearBannerError(source);
+    if (source !== "action") suppressBannerSource(source);
+  }
+  renderErrorBanner();
+};
+
+function renderOverrideFields() {
+  const container = $("override-fields");
+  container.replaceChildren();
+  for (const field of OVERRIDE_FIELDS) {
+    const controlId = overrideControlId(field);
+    const cell = document.createElement("div");
+    const label = document.createElement("label");
+    label.htmlFor = controlId;
+    label.textContent = field.label;
+    if (field.hint) {
+      const hint = document.createElement("span");
+      hint.className = "hint";
+      hint.textContent = ` ${field.hint}`;
+      label.appendChild(hint);
+    }
+
+    let control;
+    if (field.kind === "bool") {
+      control = document.createElement("select");
+      control.id = controlId;
+      for (const [value, labelText] of [
+        ["", field.blankLabel],
+        ["true", "true"],
+        ["false", "false"],
+      ]) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = labelText;
+        control.appendChild(option);
+      }
+    } else {
+      control = document.createElement("input");
+      control.id = controlId;
+      control.type = "number";
+      control.step = "1";
+      if (field.min !== undefined && field.min !== null) {
+        control.min = String(field.min);
+      }
+      if (field.max !== undefined && field.max !== null) {
+        control.max = String(field.max);
+      }
+      if (field.blankLabel) control.placeholder = field.blankLabel;
+    }
+
+    cell.appendChild(label);
+    cell.appendChild(control);
+    container.appendChild(cell);
+  }
+}
+
+function readOverrideInputs() {
+  const values = {};
+  for (const field of OVERRIDE_FIELDS) {
+    const el = $(overrideControlId(field));
+    if (el && field.kind === "int" && el.validity && el.validity.badInput) {
+      // A number input with unparseable partial text reports value="" and
+      // badInput=true; pass a sentinel so it is rejected instead of blank.
+      values[field.key] = "invalid";
+    } else {
+      values[field.key] = el ? el.value : "";
+    }
+  }
+  return values;
+}
+
+function collectOverrides() {
+  return collectOverridesFromValues(readOverrideInputs());
+}
+
+function fillSettings(s) {
+  $("port").value = s.listenPort;
+  $("start-minimized").checked = !!s.startMinimized;
+  const o = s.overrides || {};
+  for (const field of OVERRIDE_FIELDS) {
+    const el = $(overrideControlId(field));
+    if (el) el.value = formatOverrideValue(o[field.key]);
+  }
+}
+
+async function loadSettings() {
+  try {
+    fillSettings(await Service.GetSettings());
+    clearBannerError("settings");
+  } catch (err) {
+    console.error("load settings", err);
+    setBannerError("settings", `load settings: ${errorMessage(err)}`);
+  }
+}
+
+function clearSettingsMessage() {
+  $("settings-msg").textContent = "";
+}
+
+function applyPreset(name) {
+  const preset = PRESETS[name];
+  if (!preset) return;
+  for (const field of OVERRIDE_FIELDS) {
+    const el = $(overrideControlId(field));
+    if (el) el.value = formatOverrideValue(preset[field.key]);
+  }
+  clearSettingsMessage();
+}
+
+async function saveSettings() {
+  const button = $("save-settings");
+  if (button.disabled) return;
+  button.disabled = true;
+  clearActionError();
+  clearSettingsMessage();
+  try {
+    const { overrides, errors } = collectOverrides();
+    if (errors.length > 0) {
+      $("settings-msg").textContent = `Invalid overrides: ${errors.join("; ")}`;
+      return;
+    }
+    const portRaw = $("port").value.trim();
+    if (!/^\d+$/.test(portRaw)) {
+      $("settings-msg").textContent = "Listen port must be a whole number from 1 to 65535.";
+      return;
+    }
+    const listenPort = Number(portRaw);
+    if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
+      $("settings-msg").textContent = "Listen port must be 1-65535.";
+      return;
+    }
+    const current = await Service.GetSettings();
+    const next = {
+      ...current,
+      listenPort,
+      startMinimized: $("start-minimized").checked,
+      overrides,
+    };
+    await Service.SaveSettings(next);
+    $("settings-msg").textContent = "Saved.";
+    await loadSettings();
+    await refreshStatus();
+  } catch (err) {
+    console.error("save", err);
+    $("settings-msg").textContent = `Save failed: ${errorMessage(err)}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+let statusChain = Promise.resolve();
+
+function refreshStatus() {
+  const run = statusChain.then(doRefreshStatus, doRefreshStatus);
+  statusChain = run.catch(() => {});
+  return run;
+}
+
+async function doRefreshStatus() {
   try {
     const st = await Service.GetStatus();
     statePill.textContent = st.state;
@@ -50,8 +300,9 @@ async function refreshStatus() {
     $("dev-warning").classList.toggle("hidden", !devActive);
     $("dev-enable-panel").classList.toggle("hidden", devActive);
     $("dev-active-panel").classList.toggle("hidden", !devActive);
+    clearBannerError("status");
   } catch (err) {
-    console.error("status", err);
+    reportPollError("status", err);
   }
 }
 
@@ -62,58 +313,7 @@ const HISTORY_MAX = 240;
 let statsPrev = null;
 let statsPrevAt = 0;
 let statsHistory = [];
-
-function fmtBytes(n) {
-  const v = Math.max(0, Number(n) || 0);
-  if (v < 1024) return `${Math.round(v)} B`;
-  const units = ["KiB", "MiB", "GiB", "TiB"];
-  let x = v / 1024;
-  let i = 0;
-  while (x >= 1024 && i < units.length - 1) {
-    x /= 1024;
-    i++;
-  }
-  const digits = x >= 100 ? 0 : x >= 10 ? 1 : 2;
-  return `${x.toFixed(digits)} ${units[i]}`;
-}
-
-function fmtRate(n) { return `${fmtBytes(n)}/s`; }
-
-function fmtRateNumber(n) {
-  const v = Number(n) || 0;
-  if (v <= 0) return "0";
-  if (v < 10) return v.toFixed(1);
-  if (v < 1000) return String(Math.round(v));
-  return Math.round(v).toLocaleString("en-US");
-}
-
-function fmtCount(n) {
-  const v = Math.max(0, Math.round(Number(n) || 0));
-  return v.toLocaleString("en-US");
-}
-
-function fmtMs(ms) {
-  const v = Number(ms) || 0;
-  if (v <= 0) return "0 ms";
-  if (v < 10) return `${v.toFixed(1)} ms`;
-  return `${Math.round(v)} ms`;
-}
-
-function fmtAge(seconds) {
-  let s = Math.max(0, Math.floor(Number(seconds) || 0));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
-  const h = Math.floor(m / 60);
-  return `${h}h ${String(m % 60).padStart(2, "0")}m`;
-}
-
-function counterRate(cur, prev, dtMs) {
-  if (prev === undefined || prev === null || dtMs <= 0) return 0;
-  const delta = Number(cur) - Number(prev);
-  if (!Number.isFinite(delta) || delta < 0) return 0;
-  return delta / (dtMs / 1000);
-}
+let statsChain = Promise.resolve();
 
 function updateStats(st, rates) {
   const p = st.proxy || {};
@@ -152,10 +352,19 @@ function updateStats(st, rates) {
   $("stat-errors-sub").textContent = `${fmtCount(t.taints)} taints · ${fmtCount(inErrs)} KCP in errors`;
 }
 
+let lastSessionsSignature = null;
+
 function renderSessions(sessions) {
   const body = $("sessions-body");
+  const list = Array.isArray(sessions) ? sessions : [];
+  const signature = JSON.stringify(
+    list.map((s) => [s.generation, s.endpoint, s.state, s.streams, s.upBytes, s.downBytes, s.ageSeconds]),
+  );
+  if (signature === lastSessionsSignature) return;
+  lastSessionsSignature = signature;
+
   body.replaceChildren();
-  if (!sessions || sessions.length === 0) {
+  if (list.length === 0) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 7;
@@ -166,7 +375,7 @@ function renderSessions(sessions) {
     return;
   }
   const knownStates = new Set(["healthy", "opening", "tainted", "unknown"]);
-  for (const s of sessions) {
+  for (const s of list) {
     const tr = document.createElement("tr");
     const state = knownStates.has(s.state) ? s.state : "unknown";
     const cells = [
@@ -186,15 +395,6 @@ function renderSessions(sessions) {
     }
     body.appendChild(tr);
   }
-}
-
-function niceMax(v) {
-  if (!Number.isFinite(v) || v <= 0) return 1;
-  const exp = Math.floor(Math.log10(v));
-  const base = Math.pow(10, exp);
-  const frac = v / base;
-  const nice = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 5 ? 5 : 10;
-  return nice * base;
 }
 
 function renderChart(svgId, samples, keys, classes, peakId, now, formatValue) {
@@ -249,7 +449,13 @@ function renderChart(svgId, samples, keys, classes, peakId, now, formatValue) {
   if (peakEl) peakEl.textContent = `peak ${formatValue(peak)}`;
 }
 
-async function refreshStats() {
+function refreshStats() {
+  const run = statsChain.then(doRefreshStats, doRefreshStats);
+  statsChain = run.catch(() => {});
+  return run;
+}
+
+async function doRefreshStats() {
   try {
     const st = await Service.GetStats();
     const now = performance.now();
@@ -294,210 +500,286 @@ async function refreshStats() {
       now,
       (v) => `${fmtRateNumber(v)}/s`,
     );
+    clearBannerError("stats");
   } catch (err) {
-    console.error("stats", err);
+    reportPollError("stats", err);
   }
 }
 
-async function refreshLogs(reset = false) {
+let logEpoch = 0;
+let logLastID = 0;
+let logRendered = new Set();
+let logInFlight = false;
+let logAgain = false;
+let logResetTimer = 0;
+
+function clearLogView() {
+  logEpoch += 1;
+  logLastID = 0;
+  logRendered = new Set();
+  logEl.replaceChildren();
+}
+
+function appendLogEntries(entries) {
+  const filter = $("level-filter").value;
+  const textFilter = $("log-text").value;
+  let maxID = logLastID;
+  for (const e of entries || []) {
+    const id = Number(e.id);
+    if (Number.isFinite(id) && id > maxID) maxID = id;
+    if (!logEntryMatches(e, filter, textFilter)) continue;
+    if (logRendered.has(e.id)) continue;
+    logRendered.add(e.id);
+    const line = document.createElement("div");
+    line.className = e.level;
+    const ts = new Date(e.time).toLocaleTimeString();
+    line.textContent = `${ts} ${String(e.level).toUpperCase().padEnd(5)} ${e.message}`;
+    logEl.appendChild(line);
+  }
+  if (maxID > logLastID) logLastID = maxID;
+  if ($("autoscroll").checked) logEl.scrollTop = logEl.scrollHeight;
+  while (logEl.childElementCount > 2000) logEl.firstElementChild.remove();
+  if (logRendered.size > 4000) logRendered.clear();
+}
+
+async function startLogSync() {
+  if (logInFlight) {
+    logAgain = true;
+    return;
+  }
+  logInFlight = true;
+  logAgain = false;
+  const epoch = logEpoch;
+  const afterID = logLastID;
   try {
-    if (reset) {
-      lastLogID = 0;
-      rendered = new Map();
-      logEl.replaceChildren();
-    }
-    const entries = await Service.GetLogs(lastLogID);
-    const filter = $("level-filter").value;
-    const textFilter = $("log-text").value.trim().toLowerCase();
-    for (const e of entries) {
-      lastLogID = Math.max(lastLogID, e.id);
-      if (!passesFilter(e.level, filter)) continue;
-      if (textFilter && !String(e.message).toLowerCase().includes(textFilter)) continue;
-      if (rendered.has(e.id)) continue;
-      const line = document.createElement("div");
-      line.className = e.level;
-      const ts = new Date(e.time).toLocaleTimeString();
-      line.textContent = `${ts} ${String(e.level).toUpperCase().padEnd(5)} ${e.message}`;
-      logEl.appendChild(line);
-      rendered.set(e.id, true);
-    }
-    if ($("autoscroll").checked) logEl.scrollTop = logEl.scrollHeight;
-    while (logEl.childElementCount > 2000) logEl.firstElementChild.remove();
-    if (rendered.size > 4000) rendered.clear();
+    const entries = await Service.GetLogs(afterID);
+    if (epoch !== logEpoch) return;
+    appendLogEntries(entries);
+    clearBannerError("logs");
   } catch (err) {
-    console.error("logs", err);
+    if (epoch === logEpoch) reportPollError("logs", err);
+  } finally {
+    logInFlight = false;
+    if (logAgain && !logResetTimer) {
+      logAgain = false;
+      void startLogSync();
+    }
   }
 }
 
-function passesFilter(level, filter) {
-  if (filter === "all") return true;
-  if (filter === "info") return level !== "debug";
-  if (filter === "warn") return level === "warn" || level === "error";
-  if (filter === "error") return level === "error";
-  return true;
+async function refreshLogs() {
+  if (logResetTimer) return;
+  if (logInFlight) return;
+  await startLogSync();
 }
 
-function num(id) {
-  const raw = $(id).value.trim();
-  if (raw === "") return null;
-  const n = Number(raw);
-  return Number.isFinite(n) ? Math.trunc(n) : null;
+let logMessageTimer = 0;
+
+function setLogMessage(message) {
+  if (logMessageTimer) {
+    clearTimeout(logMessageTimer);
+    logMessageTimer = 0;
+  }
+  $("log-msg").textContent = message;
+  if (message) {
+    logMessageTimer = setTimeout(() => {
+      logMessageTimer = 0;
+      $("log-msg").textContent = "";
+    }, 5000);
+  }
 }
 
-function collectOverrides() {
-  const ack = $("acknodelay").value;
-  return {
-    mtu: num("mtu"),
-    sndwnd: num("sndwnd"),
-    rcvwnd: num("rcvwnd"),
-    nodelay: num("nodelay"),
-    interval: num("interval"),
-    resend: num("resend"),
-    nc: num("nc"),
-    dscp: num("dscp"),
-    acknodelay: ack === "" ? null : ack === "true",
+function requestLogReset(delayMs = 0) {
+  if (logResetTimer) {
+    clearTimeout(logResetTimer);
+    logResetTimer = 0;
+  }
+  // Invalidate any in-flight response immediately, but keep the visible log
+  // until the debounced reset actually runs so typing does not blank it.
+  logEpoch += 1;
+  logAgain = false;
+  if (delayMs > 0) {
+    logResetTimer = setTimeout(() => {
+      logResetTimer = 0;
+      clearLogView();
+      if (logInFlight) {
+        logAgain = true;
+      } else {
+        void startLogSync();
+      }
+    }, delayMs);
+    return;
+  }
+  clearLogView();
+  if (logInFlight) {
+    logAgain = true;
+  } else {
+    void startLogSync();
+  }
+}
+
+async function refreshLogDir() {
+  try {
+    $("log-dir").textContent = "Logs: " + (await Service.LogDir());
+    clearBannerError("log dir");
+  } catch (err) {
+    reportPollError("log dir", err);
+  }
+}
+
+function startPolling(task, intervalMs) {
+  let stopped = false;
+  let timer = 0;
+  const tick = async () => {
+    if (stopped) return;
+    try {
+      await task();
+    } catch (err) {
+      console.error("poll", err);
+    } finally {
+      if (!stopped) timer = setTimeout(tick, intervalMs);
+    }
+  };
+  timer = setTimeout(tick, intervalMs);
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
   };
 }
 
-function setField(id, value) {
-  $(id).value = value === null || value === undefined ? "" : String(value);
+function runAction(button, prefix, action) {
+  if (!button || button.disabled) return Promise.resolve();
+  button.disabled = true;
+  clearActionError();
+  return Promise.resolve()
+    .then(action)
+    .catch((err) => showActionError(prefix, err))
+    .finally(() => {
+      button.disabled = false;
+    });
 }
 
-function fillSettings(s) {
-  settings = s;
-  $("port").value = s.listenPort;
-  $("start-minimized").checked = !!s.startMinimized;
-  const o = s.overrides || {};
-  setField("mtu", o.mtu);
-  setField("sndwnd", o.sndwnd);
-  setField("rcvwnd", o.rcvwnd);
-  setField("nodelay", o.nodelay);
-  setField("interval", o.interval);
-  setField("resend", o.resend);
-  setField("nc", o.nc);
-  setField("dscp", o.dscp);
-  $("acknodelay").value = o.acknodelay === null || o.acknodelay === undefined ? "" : String(o.acknodelay);
-}
-
-async function loadSettings() {
-  try {
-    fillSettings(await Service.GetSettings());
-  } catch (err) {
-    showError("load settings", err);
-  }
-}
-
-function applyPreset(name) {
-  const presets = {
-    default: { mtu: null, sndwnd: null, rcvwnd: null, nodelay: null, interval: null, resend: null, nc: null, dscp: null, acknodelay: null },
-    lossy: { mtu: 1200, sndwnd: 1024, rcvwnd: 1024, nodelay: 0, interval: 40, resend: 2, nc: 1, dscp: 0, acknodelay: false },
-    lowlatency: { mtu: 1400, sndwnd: 1024, rcvwnd: 1024, nodelay: 1, interval: 10, resend: 2, nc: 1, dscp: 0, acknodelay: true },
-  };
-  const p = presets[name];
-  for (const [k, v] of Object.entries(p)) {
-    if (k === "acknodelay") $("acknodelay").value = v === null ? "" : String(v);
-    else setField(k, v);
-  }
-}
-
-async function saveSettings() {
-  try {
-    const current = await Service.GetSettings();
-    const next = {
-      ...current,
-      listenPort: Number($("port").value),
-      startMinimized: $("start-minimized").checked,
-      overrides: collectOverrides(),
-    };
-    await Service.SaveSettings(next);
-    $("settings-msg").textContent = "Saved.";
-    await loadSettings();
+$("pause").onclick = () =>
+  runAction($("pause"), "pause", async () => {
+    await Service.Pause();
     await refreshStatus();
-  } catch (err) {
-    showError("save", err);
-  }
-}
-
-$("pause").onclick = () => Service.Pause();
-$("resume").onclick = () => Service.Resume().catch((e) => showError("resume", e));
-$("retry").onclick = () => Service.Retry().then(refreshStatus).catch((e) => showError("retry", e));
-$("dns-dismiss").onclick = () => Service.DismissDNSWarning().then(refreshStatus).catch((e) => showError("dismiss", e));
-$("clear-log").onclick = () => Service.ClearLogs().then(() => refreshLogs(true));
-$("copy-log").onclick = async () => {
-  try {
+  });
+$("resume").onclick = () =>
+  runAction($("resume"), "resume", async () => {
+    await Service.Resume();
+    await refreshStatus();
+  });
+$("retry").onclick = () =>
+  runAction($("retry"), "retry", async () => {
+    await Service.Retry();
+    await refreshStatus();
+  });
+$("dns-dismiss").onclick = () =>
+  runAction($("dns-dismiss"), "dismiss", async () => {
+    await Service.DismissDNSWarning();
+    await refreshStatus();
+  });
+$("clear-log").onclick = () =>
+  runAction($("clear-log"), "clear log", async () => {
+    setLogMessage("");
+    await Service.ClearLogs();
+    requestLogReset(0);
+    setLogMessage("Log cleared.");
+  });
+$("copy-log").onclick = () =>
+  runAction($("copy-log"), "copy log", async () => {
+    setLogMessage("");
     await navigator.clipboard.writeText(logEl.innerText);
-    $("settings-msg").textContent = "Log copied.";
-  } catch (err) {
-    showError("copy log", err);
-  }
+    setLogMessage("Log copied.");
+  });
+$("level-filter").onchange = () => {
+  setLogMessage("");
+  requestLogReset(0);
 };
-$("level-filter").onchange = () => refreshLogs(true);
-$("log-text").oninput = () => refreshLogs(true);
+$("log-text").oninput = () => {
+  setLogMessage("");
+  requestLogReset(LOG_RESET_DEBOUNCE_MS);
+};
 $("save-settings").onclick = saveSettings;
 $("preset-default").onclick = () => applyPreset("default");
 $("preset-lossy").onclick = () => applyPreset("lossy");
 $("preset-lowlatency").onclick = () => applyPreset("lowlatency");
+$("override-fields").addEventListener("input", clearSettingsMessage);
+$("override-fields").addEventListener("change", clearSettingsMessage);
+$("port").addEventListener("input", clearSettingsMessage);
+$("start-minimized").addEventListener("change", clearSettingsMessage);
 
-$("open-log").onclick = () => Service.OpenLogFolder().catch((e) => showError("open log folder", e));
+$("open-log").onclick = () =>
+  runAction($("open-log"), "open log folder", async () => {
+    await Service.OpenLogFolder();
+  });
 
 $("dev-enable").onclick = async () => {
+  const button = $("dev-enable");
+  if (button.disabled) return;
   const password = $("dev-password").value;
   const msg = $("dev-msg");
   if (!password) {
     msg.textContent = "Enter the developer password.";
     return;
   }
+  button.disabled = true;
   try {
     await Service.EnableDeveloperMode(password);
     msg.textContent = "Developer mode enabled for this session.";
     await refreshStatus();
   } catch (err) {
-    msg.textContent = err && err.message ? err.message : String(err);
+    msg.textContent = errorMessage(err);
   } finally {
+    button.disabled = false;
     $("dev-password").value = "";
   }
 };
 
 $("dev-disable").onclick = async () => {
+  const button = $("dev-disable");
+  if (button.disabled) return;
+  button.disabled = true;
   const msg = $("dev-msg");
   try {
     await Service.DisableDeveloperMode();
     msg.textContent = "Developer mode disabled; normal protections restored.";
     await refreshStatus();
   } catch (err) {
-    msg.textContent = err && err.message ? err.message : String(err);
+    msg.textContent = errorMessage(err);
+  } finally {
+    button.disabled = false;
   }
 };
 
+let doctorRunning = false;
+
 $("doctor-run").onclick = async () => {
+  if (doctorRunning) return;
   const domain = $("doctor-domain").value.trim();
   if (!domain) return;
+  const button = $("doctor-run");
+  doctorRunning = true;
+  button.disabled = true;
   $("doctor-out").textContent = "Running checks…";
   try {
     const res = await Service.RunDoctor(domain);
     $("doctor-out").textContent = formatDoctor(res);
   } catch (err) {
-    $("doctor-out").textContent = err && err.message ? err.message : String(err);
+    $("doctor-out").textContent = errorMessage(err);
+  } finally {
+    doctorRunning = false;
+    button.disabled = false;
   }
 };
 
-function formatDoctor(res) {
-  const lines = [];
-  for (const c of (res && res.checks) || []) {
-    lines.push(`[${c.ok ? "ok" : c.warning ? "warn" : "FAIL"}] ${c.name}: ${c.detail}`);
-  }
-  if (res && res.tunnel) lines.push(`tunnel: ${res.tunnel} crypt=${res.crypt} mode=${res.mode} mtu=${res.mtu}`);
-  if (res && res.summary) lines.push(res.summary);
-  return lines.join("\n");
-}
-
+renderOverrideFields();
 await loadSettings();
 await refreshStatus();
 await refreshStats();
-await refreshLogs(true);
-setInterval(refreshStatus, 1000);
-setInterval(refreshStats, 1000);
-setInterval(() => refreshLogs(false), 1000);
-setInterval(async () => {
-  try { $("log-dir").textContent = "Logs: " + (await Service.LogDir()); } catch (_) {}
-}, 5000);
+clearLogView();
+await startLogSync();
+startPolling(refreshStatus, 1000);
+startPolling(refreshStats, 1000);
+startPolling(refreshLogs, 1000);
+startPolling(refreshLogDir, 5000);

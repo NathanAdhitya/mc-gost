@@ -9,3 +9,5 @@ frontend/node_modules/
 wailsbuild/
 mod/build/
 mod/.gradle/
+internal/ui/.assets-stage-*/
+internal/ui/.assets-backup-*/
