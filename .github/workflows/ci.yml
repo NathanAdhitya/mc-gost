@@ -62,6 +62,22 @@ jobs:
       - name: Generate Wails bindings
         run: go run -tags purego,production github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0 generate bindings -b -f "-tags=purego,production" ./cmd/mc-gost ./internal/ui
 
+      - name: Frontend tests
+        run: npm --prefix frontend run test
+
+      - name: Check generated frontend assets
+        run: npm --prefix frontend run check
+
+      - name: Assert generated frontend files are current
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- frontend/bindings internal/ui/assets
+          if [ -n "$(git status --porcelain -- frontend/bindings internal/ui/assets)" ]; then
+            echo "untracked or modified generated frontend files found" >&2
+            git status --porcelain -- frontend/bindings internal/ui/assets >&2
+            exit 1
+          fi
+
       - name: Build frontend
         run: npm --prefix frontend run build
 
@@ -70,6 +86,7 @@ jobs:
           set -euo pipefail
           go test ./internal/... ./e2e/... ./cmd/proxyprotov2udp-to-tcp
           go test -tags headless ./cmd/mc-gost
+          CGO_ENABLED=0 go test -tags purego,production ./cmd/mc-gost
 
       - name: Mod unit tests
         run: |
@@ -127,34 +144,20 @@ jobs:
           else
             version="dev-${GITHUB_SHA::7}"
           fi
+          source scripts/lib/platforms.sh
+          if ! validate_release_version "$version"; then
+            echo "::error::Resolved build version is unsafe for ldflags/JAR naming: $version"
+            exit 1
+          fi
           printf 'value=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Cross-compile release binaries
         env:
           VERSION: ${{ steps.version.outputs.value }}
+          DIST_DIR: dist
         run: |
           set -euo pipefail
-          mkdir -p dist
-          for variant in desktop headless; do
-            if [ "$variant" = desktop ]; then
-              tags="purego,production"
-            else
-              tags="headless"
-            fi
-            for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do
-              GOOS=${target%/*}
-              GOARCH=${target#*/}
-              out="dist/mc-gost-${variant}-${GOOS}-${GOARCH}"
-              ldflags="-s -w -X main.version=${VERSION}"
-              if [ "$GOOS" = "windows" ]; then
-                out="${out}.exe"
-                ldflags="${ldflags} -H windowsgui"
-              fi
-              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-                go build -tags "$tags" -trimpath -ldflags="$ldflags" \
-                -o "$out" ./cmd/mc-gost
-            done
-          done
+          scripts/build-release-binaries.sh
 
       - name: Verify headless binary boundaries
         run: |
@@ -308,18 +311,13 @@ jobs:
           unzip -p "dist/mc-gost-mod-${VERSION}.jar" mc-gost-manifest.properties
 
       - name: Create checksums
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
-          cd dist
-          set -- mc-gost-*
-          if [ "$#" -ne 13 ]; then
-            echo "expected 13 release files before checksums, found $#" >&2
-            printf '%s\n' "$@" >&2
-            exit 1
-          fi
-          sha256sum mc-gost-* > checksums.txt
-          sha256sum -c checksums.txt
-          cat checksums.txt
+          scripts/release-checksums.sh write dist "$VERSION"
+          scripts/release-checksums.sh verify dist "$VERSION"
+          cat dist/checksums.txt
 
       - name: Upload release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

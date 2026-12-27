@@ -1,0 +1,11 @@
+# Canonical release OS/arch matrix in required naming and checksum order.
+# Checksum/artifact order is desktop targets in this order, then headless
+# targets in this order, then the mod JAR.
+# Consumed by scripts/build-release-binaries.sh, scripts/release-checksums.sh,
+# mod/build.gradle, and Make targets through the shared scripts.
+linux/amd64
+linux/arm64
+windows/amd64
+windows/arm64
+darwin/amd64
+darwin/arm64

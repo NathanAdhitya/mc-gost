@@ -82,17 +82,89 @@ tasks.named('test') {
     useJUnitPlatform()
 }
 
-def manifestPlatforms = [
-    'linux.amd64': 'mc-gost-headless-linux-amd64',
-    'linux.arm64': 'mc-gost-headless-linux-arm64',
-    'windows.amd64': 'mc-gost-headless-windows-amd64.exe',
-    'windows.arm64': 'mc-gost-headless-windows-arm64.exe',
-    'darwin.amd64': 'mc-gost-headless-darwin-amd64',
-    'darwin.arm64': 'mc-gost-headless-darwin-arm64',
-]
+def platformMatrixPath = rootProject.projectDir.toPath()
+    .resolve('..')
+    .resolve('scripts')
+    .resolve('platforms.txt')
+    .normalize()
+
+def loadReleasePlatforms = {
+    if (!Files.isRegularFile(platformMatrixPath)) {
+        throw new GradleException("Platform matrix not found: ${platformMatrixPath}")
+    }
+    List<Map<String, String>> platforms = new ArrayList<Map<String, String>>()
+    Set<String> seen = new LinkedHashSet<String>()
+    Files.readAllLines(platformMatrixPath, StandardCharsets.UTF_8).each { String rawLine ->
+        String line = rawLine
+        int comment = line.indexOf('#')
+        if (comment >= 0) {
+            line = line.substring(0, comment)
+        }
+        line = line.trim()
+        if (line.isEmpty()) {
+            return
+        }
+        String[] parts = line.split('/', -1)
+        if (parts.length != 2 || !(parts[0] ==~ /[a-z0-9]+/) || !(parts[1] ==~ /[a-z0-9]+/)) {
+            throw new GradleException("Invalid platform matrix entry: ${rawLine}")
+        }
+        String os = parts[0]
+        String arch = parts[1]
+        String key = os + '.' + arch
+        if (!seen.add(key)) {
+            throw new GradleException("Duplicate platform matrix entry: ${line}")
+        }
+        String fileName = 'mc-gost-headless-' + os + '-' + arch + (os == 'windows' ? '.exe' : '')
+        platforms.add([os: os, arch: arch, key: key, fileName: fileName])
+    }
+    if (platforms.size() != 6) {
+        throw new GradleException(
+            "Platform matrix must contain exactly 6 targets, found ${platforms.size()}: ${platformMatrixPath}")
+    }
+    return platforms
+}
+
+def releasePlatforms = loadReleasePlatforms()
+
+def sha256File = { Path file ->
+    MessageDigest digest = MessageDigest.getInstance('SHA-256')
+    java.io.InputStream input = Files.newInputStream(file)
+    try {
+        byte[] buffer = new byte[64 * 1024]
+        int read
+        while ((read = input.read(buffer)) != -1) {
+            digest.update(buffer, 0, read)
+        }
+    } finally {
+        input.close()
+    }
+    byte[] hash = digest.digest()
+    StringBuilder hex = new StringBuilder(hash.length * 2)
+    for (byte value : hash) {
+        int unsigned = value & 0xFF
+        hex.append(Character.forDigit(unsigned >>> 4, 16))
+        hex.append(Character.forDigit(unsigned & 0x0F, 16))
+    }
+    return hex.toString()
+}
+
+def readZipEntryText = { ZipFile zip, String name ->
+    ZipEntry entry = zip.getEntry(name)
+    if (entry == null) {
+        throw new GradleException("Mod JAR is missing entry: ${name}")
+    }
+    java.io.InputStream input = zip.getInputStream(entry)
+    try {
+        return input.getText('UTF-8')
+    } finally {
+        input.close()
+    }
+}
 
 def headlessDir = providers.gradleProperty('headlessDir')
     .orElse(providers.environmentVariable('MC_GOST_HEADLESS_DIR'))
+def externalModJar = providers.gradleProperty('modJar')
+    .orElse(providers.environmentVariable('MC_GOST_MOD_JAR'))
 def generatedManifestDir = layout.buildDirectory.dir('generated/mod-manifest')
 def githubRepository = 'NathanAdhitya/mc-gost'
 
@@ -110,12 +182,12 @@ def generateModManifest = tasks.register('generateModManifest') {
             throw new GradleException("Release tag/version is not a safe manifest tag: ${tag}")
         }
         String rootPath = headlessDir.isPresent() ? headlessDir.get() : null
-        Path root = rootPath == null ? null : file(rootPath).toPath()
-        if (root == null) {
+        if (rootPath == null) {
             throw new GradleException(
                 'Headless binaries are required to build the mod JAR. ' +
                 'Pass -PheadlessDir=<dir> or set MC_GOST_HEADLESS_DIR.')
         }
+        Path root = file(rootPath).toPath()
         if (!Files.isDirectory(root)) {
             throw new GradleException("Headless binary directory does not exist: ${root}")
         }
@@ -123,31 +195,13 @@ def generateModManifest = tasks.register('generateModManifest') {
         List<String> lines = new ArrayList<String>()
         lines.add("releaseTag=${tag}")
         lines.add("baseUrl=${baseUrl}")
-        def digest = MessageDigest.getInstance('SHA-256')
-        manifestPlatforms.each { platformKey, fileName ->
-            Path file = root.resolve(fileName)
-            if (!Files.isRegularFile(file)) {
-                throw new GradleException("Missing headless binary for ${platformKey}: ${file}")
+        releasePlatforms.each { platform ->
+            Path binary = root.resolve(platform.get('fileName'))
+            if (!Files.isRegularFile(binary)) {
+                throw new GradleException(
+                    "Missing headless binary for ${platform.get('key')}: ${binary}")
             }
-            digest.reset()
-            java.io.InputStream input = Files.newInputStream(file)
-            try {
-                byte[] buffer = new byte[64 * 1024]
-                int read
-                while ((read = input.read(buffer)) != -1) {
-                    digest.update(buffer, 0, read)
-                }
-            } finally {
-                input.close()
-            }
-            byte[] hash = digest.digest()
-            StringBuilder hex = new StringBuilder(hash.length * 2)
-            for (byte value : hash) {
-                int unsigned = value & 0xFF
-                hex.append(Character.forDigit(unsigned >>> 4, 16))
-                hex.append(Character.forDigit(unsigned & 0x0F, 16))
-            }
-            lines.add("sha256.${platformKey}=${hex}")
+            lines.add("sha256.${platform.get('key')}=${sha256File(binary)}")
         }
         Path outputDir = generatedManifestDir.get().asFile.toPath()
         Files.createDirectories(outputDir)
@@ -171,10 +225,35 @@ jarTask.configure {
 def verifyModJar = tasks.register('verifyModJar') {
     group = 'verification'
     description = 'Checks JAR loader metadata, the six-hash manifest, and bundled classes.'
-    dependsOn jarTask
+    if (!externalModJar.isPresent()) {
+        dependsOn jarTask
+    }
+    inputs.property('version', modVersion)
+    inputs.property('headlessDir', headlessDir.orElse(''))
+    inputs.property('modJar', externalModJar.orElse(''))
 
     doLast {
-        File jarFile = jarTask.get().archiveFile.get().asFile
+        String headlessPath = headlessDir.isPresent() ? headlessDir.get() : null
+        if (headlessPath == null) {
+            throw new GradleException(
+                'Headless binaries are required to verify the mod JAR. ' +
+                'Pass -PheadlessDir=<dir> or set MC_GOST_HEADLESS_DIR.')
+        }
+        Path headlessRoot = file(headlessPath).toPath()
+        if (!Files.isDirectory(headlessRoot)) {
+            throw new GradleException("Headless binary directory does not exist: ${headlessRoot}")
+        }
+
+        File jarFile
+        if (externalModJar.isPresent()) {
+            jarFile = file(externalModJar.get())
+            if (!jarFile.isFile()) {
+                throw new GradleException("Mod JAR does not exist: ${jarFile}")
+            }
+        } else {
+            jarFile = jarTask.get().archiveFile.get().asFile
+        }
+
         Set<String> entries = new TreeSet<String>()
         new ZipFile(jarFile).withCloseable { zip ->
             Enumeration<? extends ZipEntry> zipEntries = zip.entries()
@@ -212,42 +291,85 @@ def verifyModJar = tasks.register('verifyModJar') {
         if (!forbidden.isEmpty()) {
             throw new GradleException("Mod JAR bundles forbidden entries: ${forbidden}")
         }
+
         new ZipFile(jarFile).withCloseable { zip ->
-            String fabric = zip.getInputStream(zip.getEntry('fabric.mod.json')).getText('UTF-8')
+            String fabric = readZipEntryText(zip, 'fabric.mod.json')
             if (!fabric.contains('"environment": "client"') ||
                 !fabric.contains('"minecraft": ">=1.20.5"') ||
                 !fabric.contains("\"version\": \"${metadataVersion}\"")) {
                 throw new GradleException('fabric.mod.json is not client-only with Minecraft >=1.20.5')
             }
-            String neo = zip.getInputStream(zip.getEntry('META-INF/neoforge.mods.toml')).getText('UTF-8')
+            String neo = readZipEntryText(zip, 'META-INF/neoforge.mods.toml')
             if (!neo.contains('side = "CLIENT"') || !neo.contains('versionRange = "[1.20.5,)"') ||
                 !neo.contains("version = \"${metadataVersion}\"")) {
                 throw new GradleException('neoforge.mods.toml is not client-only with Minecraft >=1.20.5')
             }
-            String manifest = zip.getInputStream(zip.getEntry('mc-gost-manifest.properties')).getText('UTF-8')
-            Properties properties = new Properties()
-            properties.load(new StringReader(manifest))
-            int hashCount = 0
-            for (Object keyObject : properties.keySet()) {
-                String key = keyObject.toString()
-                if (key.startsWith('sha256.')) {
-                    hashCount++
-                    if (!(properties.getProperty(key) ==~ /[0-9a-f]{64}/)) {
-                        throw new GradleException("Invalid SHA-256 value for ${key}")
-                    }
+            String manifest = readZipEntryText(zip, 'mc-gost-manifest.properties')
+            Map<String, String> manifestValues = new LinkedHashMap<String, String>()
+            manifest.readLines().each { String rawLine ->
+                if (rawLine.trim().isEmpty()) {
+                    return
                 }
+                int separator = rawLine.indexOf('=')
+                if (separator <= 0) {
+                    throw new GradleException("Invalid manifest line: ${rawLine}")
+                }
+                String key = rawLine.substring(0, separator).trim()
+                String value = rawLine.substring(separator + 1).trim()
+                if (manifestValues.containsKey(key)) {
+                    throw new GradleException("Duplicate manifest key: ${key}")
+                }
+                manifestValues.put(key, value)
             }
+
+            Set<String> expectedKeys = new LinkedHashSet<String>()
+            expectedKeys.add('releaseTag')
+            expectedKeys.add('baseUrl')
+            releasePlatforms.each { platform ->
+                expectedKeys.add('sha256.' + platform.get('key'))
+            }
+            if (new LinkedHashSet<String>(manifestValues.keySet()) != expectedKeys) {
+                Set<String> missingKeys = new TreeSet<String>(expectedKeys)
+                missingKeys.removeAll(manifestValues.keySet())
+                Set<String> extraKeys = new TreeSet<String>(manifestValues.keySet())
+                extraKeys.removeAll(expectedKeys)
+                throw new GradleException(
+                    "mc-gost-manifest.properties keys mismatch: missing=${missingKeys} extra=${extraKeys}")
+            }
+
             String tag = modVersion
-            if (hashCount != 6 ||
-                properties.getProperty('releaseTag') != tag ||
-                properties.getProperty('baseUrl') !=
+            if (manifestValues.get('releaseTag') != tag ||
+                manifestValues.get('baseUrl') !=
                     "https://github.com/${githubRepository}/releases/download/${tag}") {
                 throw new GradleException('mc-gost-manifest.properties is incomplete or not pinned')
+            }
+
+            releasePlatforms.each { platform ->
+                String key = 'sha256.' + platform.get('key')
+                String expectedHash = manifestValues.get(key)
+                if (expectedHash == null || !(expectedHash ==~ /[0-9a-f]{64}/)) {
+                    throw new GradleException("Invalid SHA-256 value for ${key}")
+                }
+                Path binary = headlessRoot.resolve(platform.get('fileName'))
+                if (!Files.isRegularFile(binary)) {
+                    throw new GradleException(
+                        "Missing headless binary for ${platform.get('key')}: ${binary}")
+                }
+                String actualHash = sha256File(binary)
+                if (actualHash != expectedHash) {
+                    throw new GradleException(
+                        "Manifest checksum mismatch for ${platform.get('key')}: " +
+                        "manifest=${expectedHash} actual=${actualHash}")
+                }
             }
         }
     }
 }
 
 tasks.named('assemble') {
+    dependsOn verifyModJar
+}
+
+tasks.named('check') {
     dependsOn verifyModJar
 }

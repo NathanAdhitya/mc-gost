@@ -47,105 +47,48 @@ jobs:
       contents: write
       actions: read
     steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: basic
+
       - name: Download release bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mc-gost-release
           path: dist
 
-      - name: Verify release artifacts
+      - name: Verify release bundle and checksums
         env:
           TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          cd dist
-          expected="$(
-            for variant in desktop headless; do
-              for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do
-                os="${target%/*}"
-                arch="${target#*/}"
-                name="mc-gost-${variant}-${os}-${arch}"
-                if [ "$os" = "windows" ]; then
-                  name="${name}.exe"
-                fi
-                printf '%s\n' "$name"
-              done
-            done
-            printf '%s\n' "mc-gost-mod-${TAG}.jar" "checksums.txt"
-          )"
-          expected="$(printf '%s\n' "$expected" | sort)"
-          actual="$(find . -maxdepth 1 -type f -printf '%f\n' | sort)"
-          if [ "$actual" != "$expected" ]; then
-            echo "unexpected release bundle contents:" >&2
-            printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual" >&2
-            exit 1
-          fi
-          sha256sum -c checksums.txt
-          python3 - <<'PY'
-          import hashlib
-          import os
-          import zipfile
-          from pathlib import Path
+          scripts/release-checksums.sh verify dist "$TAG"
 
-          tag = os.environ["TAG"]
-          repo = os.environ["REPO"]
-          jar_path = Path(f"mc-gost-mod-{tag}.jar")
-          expected_entry = {
-              "fabric.mod.json",
-              "META-INF/neoforge.mods.toml",
-              "mc-gost-manifest.properties",
-          }
-          platform_files = {
-              "linux.amd64": "mc-gost-headless-linux-amd64",
-              "linux.arm64": "mc-gost-headless-linux-arm64",
-              "windows.amd64": "mc-gost-headless-windows-amd64.exe",
-              "windows.arm64": "mc-gost-headless-windows-arm64.exe",
-              "darwin.amd64": "mc-gost-headless-darwin-amd64",
-              "darwin.arm64": "mc-gost-headless-darwin-arm64",
-          }
-          with zipfile.ZipFile(jar_path) as jar:
-              names = set(jar.namelist())
-              missing = expected_entry - names
-              if missing:
-                  raise SystemExit(f"mod JAR missing entries: {sorted(missing)}")
-              for name in names:
-                  if name.endswith(".jar"):
-                      raise SystemExit(f"mod JAR bundles another JAR: {name}")
-                  if name.endswith(".class") and not name.startswith("dev/mcgost/mod/"):
-                      raise SystemExit(f"mod JAR bundles a foreign class: {name}")
-              fabric = jar.read("fabric.mod.json").decode("utf-8")
-              if '"environment": "client"' not in fabric or '"minecraft": ">=1.20.5"' not in fabric:
-                  raise SystemExit("fabric.mod.json is not client-only with Minecraft >=1.20.5")
-              neoforge = jar.read("META-INF/neoforge.mods.toml").decode("utf-8")
-              if 'side = "CLIENT"' not in neoforge or 'versionRange = "[1.20.5,)"' not in neoforge:
-                  raise SystemExit("neoforge.mods.toml is not client-only with Minecraft >=1.20.5")
-              raw_manifest = jar.read("mc-gost-manifest.properties").decode("utf-8")
-
-          manifest = {}
-          for line in raw_manifest.splitlines():
-              if not line.strip():
-                  continue
-              if "=" not in line:
-                  raise SystemExit(f"invalid manifest line: {line!r}")
-              key, value = line.split("=", 1)
-              if key in manifest:
-                  raise SystemExit(f"duplicate manifest key: {key}")
-              manifest[key] = value.strip()
-          expected_keys = {"releaseTag", "baseUrl"} | {f"sha256.{key}" for key in platform_files}
-          if set(manifest) != expected_keys:
-              raise SystemExit(f"unexpected manifest keys: {sorted(set(manifest) ^ expected_keys)}")
-          if manifest["releaseTag"] != tag:
-              raise SystemExit(f"manifest release tag {manifest['releaseTag']!r} != {tag!r}")
-          expected_base = f"https://github.com/{repo}/releases/download/{tag}"
-          if manifest["baseUrl"] != expected_base:
-              raise SystemExit(f"manifest base URL {manifest['baseUrl']!r} != {expected_base!r}")
-          for platform, filename in platform_files.items():
-              actual = hashlib.sha256(Path(filename).read_bytes()).hexdigest()
-              if manifest[f"sha256.{platform}"] != actual:
-                  raise SystemExit(f"manifest checksum mismatch for {platform}")
-          print("mod JAR metadata, no-dependency layout, and six headless checksums verified")
-          PY
+      - name: Verify mod JAR metadata and manifest hashes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (
+            cd mod
+            ./gradlew --no-daemon \
+              -Pversion="$TAG" \
+              -PheadlessDir="$GITHUB_WORKSPACE/dist" \
+              -PmodJar="$GITHUB_WORKSPACE/dist/mc-gost-mod-${TAG}.jar" \
+              verifyModJar
+          )
 
       - name: Publish GitHub release
         env:
