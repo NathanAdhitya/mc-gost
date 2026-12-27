@@ -2,7 +2,6 @@ package dev.mcgost.mod;
 
 import dev.mcgost.mod.launch.LaunchController;
 import dev.mcgost.mod.logging.ModLog;
-import dev.mcgost.mod.logging.ModLogs;
 import dev.mcgost.mod.logging.StderrLog;
 import java.nio.file.Path;
 
@@ -13,7 +12,7 @@ public final class McGostMod {
     public static void start(Path configDir) {
         ModLog log = null;
         try {
-            log = ModLogs.slf4j();
+            log = ModLog.slf4j();
             LaunchController controller = LaunchController.createDefault(configDir, log);
             controller.start();
         } catch (Throwable t) {

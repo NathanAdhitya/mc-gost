@@ -2,7 +2,6 @@ package dev.mcgost.mod.config;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -28,7 +27,6 @@ class ModConfigTest {
         assertEquals(25565, config.listenPort());
         assertTrue(config.dnsFilterCheck());
         assertEquals("{}", config.overridesJson());
-        assertTrue(config.overrides().isEmpty());
 
         Path file = configDir.resolve(ModConfig.FILE_NAME);
         assertTrue(Files.isRegularFile(file));
@@ -101,7 +99,6 @@ class ModConfigTest {
         assertEquals(25565, config.listenPort());
         assertTrue(config.dnsFilterCheck());
         assertEquals("{}", config.overridesJson());
-        assertTrue(config.overrides().isEmpty());
     }
 
     @Test
@@ -112,8 +109,8 @@ class ModConfigTest {
         assertEquals(MissingBinaryAction.ALLOW, ModConfig.parse("missingBinary= ALLOW \n").missingBinary());
 
         for (String value : new String[] {"", "yes", "true", "1", "always", "ask allow"}) {
-            ModConfigException error = assertThrows(
-                    ModConfigException.class,
+            IOException error = assertThrows(
+                    IOException.class,
                     () -> ModConfig.parse("missingBinary=" + value + "\n"),
                     "missingBinary value should fail: " + value);
             assertTrue(error.getMessage().contains("missingBinary"));
@@ -129,8 +126,8 @@ class ModConfigTest {
     @Test
     void invalidListenPortsFailClosed() {
         for (String value : new String[] {"", "0", "65536", "-1", "abc", "25565x", "1.5", "99999999999999999999"}) {
-            ModConfigException error = assertThrows(
-                    ModConfigException.class,
+            IOException error = assertThrows(
+                    IOException.class,
                     () -> ModConfig.parse("headless.listenPort=" + value + "\n"),
                     "port value should fail: " + value);
             assertTrue(error.getMessage().contains("headless.listenPort"));
@@ -148,17 +145,17 @@ class ModConfigTest {
 
     @Test
     void invalidBooleansFailClosed() {
-        assertThrows(ModConfigException.class, () -> ModConfig.parse("enabled=yes\n"));
-        assertThrows(ModConfigException.class, () -> ModConfig.parse("headless.acknodelay=1\n"));
-        assertThrows(ModConfigException.class, () -> ModConfig.parse("headless.acknodelay=maybe\n"));
-        assertThrows(ModConfigException.class, () -> ModConfig.parse("headless.dnsFilterCheck=maybe\n"));
+        assertThrows(IOException.class, () -> ModConfig.parse("enabled=yes\n"));
+        assertThrows(IOException.class, () -> ModConfig.parse("headless.acknodelay=1\n"));
+        assertThrows(IOException.class, () -> ModConfig.parse("headless.acknodelay=maybe\n"));
+        assertThrows(IOException.class, () -> ModConfig.parse("headless.dnsFilterCheck=maybe\n"));
     }
 
     @Test
     void invalidIntegersFailClosed() {
         for (String value : new String[] {"abc", "1.5", "0x10", "--1", "999999999999999999999999"}) {
-            ModConfigException error = assertThrows(
-                    ModConfigException.class,
+            IOException error = assertThrows(
+                    IOException.class,
                     () -> ModConfig.parse("headless.mtu=" + value + "\n"),
                     "value should fail: " + value);
             assertTrue(error.getMessage().contains("headless.mtu"));
@@ -167,16 +164,16 @@ class ModConfigTest {
 
     @Test
     void unknownKeysFailClosed() {
-        ModConfigException error = assertThrows(
-                ModConfigException.class, () -> ModConfig.parse("variant=desktop\n"));
+        IOException error = assertThrows(
+                IOException.class, () -> ModConfig.parse("variant=desktop\n"));
         assertTrue(error.getMessage().contains("unknown config key"));
-        assertThrows(ModConfigException.class, () -> ModConfig.parse("garbage\n"));
+        assertThrows(IOException.class, () -> ModConfig.parse("garbage\n"));
     }
 
     @Test
     void rejectsDuplicateKeysAndAcceptsUtf8Bom() throws Exception {
-        ModConfigException duplicate =
-                assertThrows(ModConfigException.class, () -> ModConfig.parse("enabled=true\nenabled=false\n"));
+        IOException duplicate =
+                assertThrows(IOException.class, () -> ModConfig.parse("enabled=true\nenabled=false\n"));
         assertTrue(duplicate.getMessage().contains("duplicate"));
 
         ModConfig config = ModConfig.parse("\uFEFFenabled=false\nheadless.mtu=1350\n");
@@ -186,21 +183,21 @@ class ModConfigTest {
 
     @Test
     void malformedPropertiesSyntaxFailsClosed() {
-        ModConfigException error = assertThrows(
-                ModConfigException.class, () -> ModConfig.parse("headless.mtu=\\uZZZZ\n"));
+        IOException error = assertThrows(
+                IOException.class, () -> ModConfig.parse("headless.mtu=\\uZZZZ\n"));
         assertTrue(error.getMessage().contains("properties syntax"));
     }
 
     @Test
     void oversizedConfigIsBoundedBeforeParsing() throws Exception {
         String text = "enabled=true\n" + "#".repeat(ModConfig.MAX_FILE_BYTES);
-        ModConfigException error = assertThrows(ModConfigException.class, () -> ModConfig.parse(text));
+        IOException error = assertThrows(IOException.class, () -> ModConfig.parse(text));
         assertTrue(error.getMessage().contains("exceeds"));
 
         Path configDir = tempDir.resolve("big");
         Files.createDirectories(configDir);
         Files.writeString(configDir.resolve(ModConfig.FILE_NAME), text, StandardCharsets.UTF_8);
-        assertThrows(ModConfigException.class, () -> ModConfig.loadOrCreate(configDir));
+        assertThrows(IOException.class, () -> ModConfig.loadOrCreate(configDir));
     }
 
     @Test
@@ -210,13 +207,13 @@ class ModConfigTest {
         Files.write(
                 configDir.resolve(ModConfig.FILE_NAME),
                 new byte[] {'e', 'n', 'a', 'b', 'l', 'e', 'd', '=', (byte) 0xFF, '\n'});
-        ModConfigException error =
-                assertThrows(ModConfigException.class, () -> ModConfig.loadOrCreate(configDir));
+        IOException error =
+                assertThrows(IOException.class, () -> ModConfig.loadOrCreate(configDir));
         assertTrue(error.getMessage().contains("UTF-8"));
 
         Path directoryConfig = tempDir.resolve("directory-config");
         Files.createDirectories(directoryConfig.resolve(ModConfig.FILE_NAME));
-        assertThrows(ModConfigException.class, () -> ModConfig.loadOrCreate(directoryConfig));
+        assertThrows(IOException.class, () -> ModConfig.loadOrCreate(directoryConfig));
     }
 
     @Test
@@ -235,8 +232,6 @@ class ModConfigTest {
                         "{\"mtu\":1350,\"acknodelay\":false}",
                         "--watch-stdin"),
                 command);
-        assertNotNull(config.overrides().get("mtu"));
-        assertEquals(1350L, config.overrides().get("mtu"));
 
         ModConfig noDNS = ModConfig.parse("headless.dnsFilterCheck=false\n");
         assertEquals(

@@ -143,7 +143,9 @@ public final class LaunchController {
 
             @Override
             public Process startChild(Path binary, ModConfig config) throws Exception {
-                return HeadlessProcess.start(binary, config);
+                ProcessBuilder builder = new ProcessBuilder(config.commandLine(binary));
+                builder.redirectErrorStream(true);
+                return builder.start();
             }
 
             @Override

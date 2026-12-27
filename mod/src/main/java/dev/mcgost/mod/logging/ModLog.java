@@ -1,11 +1,22 @@
 package dev.mcgost.mod.logging;
 
+import org.slf4j.LoggerFactory;
+
 /**
  * Minimal logging abstraction so the launcher core can be tested without a
- * logging backend. Production code adapts SLF4J in {@link ModLogs}. Callers use
- * the safe wrappers so a failing backend cannot escape into Minecraft.
+ * logging backend. Production code uses the SLF4J adapter and callers use the
+ * safe wrappers so a failing backend cannot escape into Minecraft.
  */
 public interface ModLog {
+    static ModLog slf4j() {
+        try {
+            return new Slf4jModLog(LoggerFactory.getLogger("mc-gost"));
+        } catch (Throwable t) {
+            StderrLog.write("ERROR", "mc-gost: could not initialize SLF4J logging", t);
+            return StderrLog.instance();
+        }
+    }
+
     void info(String message);
 
     void warn(String message);

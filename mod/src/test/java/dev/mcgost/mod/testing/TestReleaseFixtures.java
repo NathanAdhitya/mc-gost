@@ -48,10 +48,6 @@ public final class TestReleaseFixtures {
         return manifestText(RELEASE_TAG, DEFAULT_CHECKSUMS);
     }
 
-    public static String manifestText(String releaseTag) {
-        return manifestText(releaseTag, DEFAULT_CHECKSUMS);
-    }
-
     public static String manifestText(String releaseTag, Map<String, String> checksums) {
         List<String> lines = new ArrayList<>();
         lines.add("releaseTag=" + releaseTag);

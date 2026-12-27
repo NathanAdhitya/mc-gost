@@ -1,8 +1,6 @@
 package dev.mcgost.mod.install;
 
-import dev.mcgost.mod.download.DownloadProgress;
 import dev.mcgost.mod.download.DownloadResult;
-import dev.mcgost.mod.download.Downloader;
 import dev.mcgost.mod.release.BuildManifest;
 import dev.mcgost.mod.release.TargetPlatform;
 import dev.mcgost.mod.testing.TestLog;
@@ -17,7 +15,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -27,7 +24,6 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.CodeSource;
-import java.time.Duration;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -82,8 +78,14 @@ class BinaryInstallerCrossProcessLockTest {
         outputReader.setDaemon(true);
         outputReader.start();
 
-        FakeDownloader downloader = new FakeDownloader(data, sha);
-        BinaryInstaller installer = new BinaryInstaller(downloader, new TestLog());
+        AtomicInteger calls = new AtomicInteger();
+        BinaryInstaller installer = new BinaryInstaller(
+                (source, destination, maxBytes, timeout, progress) -> {
+                    calls.incrementAndGet();
+                    Files.write(destination, data);
+                    return new DownloadResult(data.length, sha);
+                },
+                new TestLog());
         ExecutorService pool = Executors.newSingleThreadExecutor();
         try {
             assertTrue(
@@ -95,7 +97,7 @@ class BinaryInstallerCrossProcessLockTest {
 
             Future<Path> installation = pool.submit(() -> installer.install(manifest, platform, cache));
             assertThrows(TimeoutException.class, () -> installation.get(500, TimeUnit.MILLISECONDS));
-            assertEquals(0, downloader.calls.get(), "install must not download while the lock is held");
+            assertEquals(0, calls.get(), "install must not download while the lock is held");
             assertFalse(Files.exists(expected), "install must not create the binary while the lock is held");
 
             try (OutputStream stdin = process.getOutputStream()) {
@@ -112,7 +114,7 @@ class BinaryInstallerCrossProcessLockTest {
 
             Path installed = installation.get(10, TimeUnit.SECONDS);
             assertEquals(expected, installed);
-            assertEquals(1, downloader.calls.get());
+            assertEquals(1, calls.get());
             assertTrue(Files.isRegularFile(installed, LinkOption.NOFOLLOW_LINKS));
             assertEquals(BINARY_CONTENT, Files.readString(installed, StandardCharsets.UTF_8));
             assertEquals(sha, TestReleaseFixtures.sha256Hex(Files.readAllBytes(installed)));
@@ -186,29 +188,5 @@ class BinaryInstallerCrossProcessLockTest {
 
     private static boolean isWindows() {
         return System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("windows");
-    }
-
-    private static final class FakeDownloader implements Downloader {
-        final byte[] data;
-        final String sha;
-        final AtomicInteger calls = new AtomicInteger();
-
-        FakeDownloader(byte[] data, String sha) {
-            this.data = data;
-            this.sha = sha;
-        }
-
-        @Override
-        public DownloadResult download(
-                URI source,
-                Path destination,
-                long maxBytes,
-                Duration timeout,
-                DownloadProgress progress)
-                throws IOException {
-            calls.incrementAndGet();
-            Files.write(destination, data);
-            return new DownloadResult(data.length, sha);
-        }
     }
 }

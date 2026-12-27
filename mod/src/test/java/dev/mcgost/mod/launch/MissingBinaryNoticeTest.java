@@ -4,6 +4,7 @@ import dev.mcgost.mod.install.BinaryInstaller;
 import dev.mcgost.mod.release.BuildManifest;
 import dev.mcgost.mod.release.TargetPlatform;
 import dev.mcgost.mod.testing.TestLog;
+import dev.mcgost.mod.testing.TestReleaseFixtures;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -113,18 +114,6 @@ class MissingBinaryNoticeTest {
     }
 
     private static BuildManifest manifest() throws IOException {
-        String zero = "0".repeat(64);
-        String text = String.join(
-                "\n",
-                "releaseTag=v1.2.3",
-                "baseUrl=https://github.com/NathanAdhitya/mc-gost/releases/download/v1.2.3",
-                "sha256.linux.amd64=" + EXPECTED_SHA,
-                "sha256.linux.arm64=" + zero,
-                "sha256.windows.amd64=" + zero,
-                "sha256.windows.arm64=" + zero,
-                "sha256.darwin.amd64=" + zero,
-                "sha256.darwin.arm64=" + zero,
-                "");
-        return BuildManifest.parse(text);
+        return TestReleaseFixtures.manifestWithChecksum(LINUX, EXPECTED_SHA);
     }
 }

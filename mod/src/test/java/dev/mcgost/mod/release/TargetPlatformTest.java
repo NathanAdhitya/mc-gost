@@ -54,17 +54,17 @@ class TargetPlatformTest {
 
     @Test
     void rejectsUnsupportedOperatingSystems() {
-        UnsupportedPlatformException error = assertThrows(
-                UnsupportedPlatformException.class, () -> TargetPlatform.detect("FreeBSD", "amd64"));
+        IOException error = assertThrows(
+                IOException.class, () -> TargetPlatform.detect("FreeBSD", "amd64"));
         assertTrue(error.getMessage().contains("FreeBSD"));
-        assertThrows(UnsupportedPlatformException.class, () -> TargetPlatform.detect("", "amd64"));
+        assertThrows(IOException.class, () -> TargetPlatform.detect("", "amd64"));
     }
 
     @Test
     void rejectsUnsupportedArchitectures() {
         for (String arch : new String[] {"x86", "i386", "ppc64le", "riscv64", "", "arm"}) {
-            UnsupportedPlatformException error = assertThrows(
-                    UnsupportedPlatformException.class, () -> TargetPlatform.detect("Linux", arch));
+            IOException error = assertThrows(
+                    IOException.class, () -> TargetPlatform.detect("Linux", arch));
             assertTrue(error.getMessage().contains("Unsupported architecture"));
         }
     }
@@ -112,8 +112,8 @@ class TargetPlatformTest {
 
     @Test
     void rejectsUnknownOperatingSystemInCachePaths() {
-        UnsupportedPlatformException error = assertThrows(
-                UnsupportedPlatformException.class,
+        IOException error = assertThrows(
+                IOException.class,
                 () -> CachePaths.userCacheDir("FreeBSD", "/home/tester", Map.of()));
         assertTrue(error.getMessage().contains("FreeBSD"));
         assertThrows(IOException.class, () -> CachePaths.userCacheDir("", "/home/tester", Map.of()));

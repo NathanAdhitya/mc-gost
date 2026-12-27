@@ -1,5 +1,6 @@
 package dev.mcgost.mod.release;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
 
@@ -29,15 +30,15 @@ public record TargetPlatform(String os, String arch) {
         }
     }
 
-    public static TargetPlatform current() throws UnsupportedPlatformException {
+    public static TargetPlatform current() throws IOException {
         return detect(System.getProperty("os.name", ""), System.getProperty("os.arch", ""));
     }
 
-    public static TargetPlatform detect(String osName, String osArch) throws UnsupportedPlatformException {
+    public static TargetPlatform detect(String osName, String osArch) throws IOException {
         return new TargetPlatform(detectOs(osName), normalizeArch(osArch));
     }
 
-    static String detectOs(String osName) throws UnsupportedPlatformException {
+    static String detectOs(String osName) throws IOException {
         String value = osName == null ? "" : osName.toLowerCase(Locale.ROOT);
         if (value.equals("darwin") || value.contains("mac")) {
             return DARWIN;
@@ -48,15 +49,15 @@ public record TargetPlatform(String os, String arch) {
         if (value.contains("linux")) {
             return LINUX;
         }
-        throw new UnsupportedPlatformException("Unsupported operating system: " + osName);
+        throw new IOException("Unsupported operating system: " + osName);
     }
 
-    private static String normalizeArch(String osArch) throws UnsupportedPlatformException {
+    private static String normalizeArch(String osArch) throws IOException {
         String value = osArch == null ? "" : osArch.toLowerCase(Locale.ROOT);
         return switch (value) {
             case "amd64", "x86_64", "x64" -> AMD64;
             case "aarch64", "arm64" -> ARM64;
-            default -> throw new UnsupportedPlatformException("Unsupported architecture: " + osArch);
+            default -> throw new IOException("Unsupported architecture: " + osArch);
         };
     }
 

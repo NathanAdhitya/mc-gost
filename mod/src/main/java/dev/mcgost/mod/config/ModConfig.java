@@ -12,7 +12,6 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -60,7 +59,6 @@ public final class ModConfig {
     private final MissingBinaryAction missingBinary;
     private final int listenPort;
     private final boolean dnsFilterCheck;
-    private final Map<String, Object> overrides;
     private final String overridesJson;
 
     private ModConfig(
@@ -73,7 +71,6 @@ public final class ModConfig {
         this.missingBinary = missingBinary;
         this.listenPort = listenPort;
         this.dnsFilterCheck = dnsFilterCheck;
-        this.overrides = Collections.unmodifiableMap(new LinkedHashMap<>(overrides));
         this.overridesJson = serializeOverrides(overrides);
     }
 
@@ -82,7 +79,7 @@ public final class ModConfig {
      */
     public static ModConfig loadOrCreate(Path configDir) throws IOException {
         if (configDir == null) {
-            throw new ModConfigException("config directory is not set");
+            throw new IOException("config directory is not set");
         }
         Files.createDirectories(configDir);
         Path file = configDir.resolve(FILE_NAME);
@@ -99,14 +96,14 @@ public final class ModConfig {
             }
         }
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
-            throw new ModConfigException("config path is not a regular file: " + file);
+            throw new IOException("config path is not a regular file: " + file);
         }
         byte[] bytes;
         try (InputStream in = Files.newInputStream(file)) {
             bytes = in.readNBytes(MAX_FILE_BYTES + 1);
         }
         if (bytes.length > MAX_FILE_BYTES) {
-            throw new ModConfigException("config file exceeds " + MAX_FILE_BYTES + " bytes");
+            throw new IOException("config file exceeds " + MAX_FILE_BYTES + " bytes");
         }
         return parse(decodeUtf8(bytes));
     }
@@ -114,10 +111,10 @@ public final class ModConfig {
     /** Parses config text that the caller has already bounded. */
     public static ModConfig parse(String text) throws IOException {
         if (text == null) {
-            throw new ModConfigException("config is missing");
+            throw new IOException("config is missing");
         }
         if (text.getBytes(StandardCharsets.UTF_8).length > MAX_FILE_BYTES) {
-            throw new ModConfigException("config file exceeds " + MAX_FILE_BYTES + " bytes");
+            throw new IOException("config file exceeds " + MAX_FILE_BYTES + " bytes");
         }
         if (!text.isEmpty() && text.charAt(0) == '\uFEFF') {
             text = text.substring(1);
@@ -126,13 +123,13 @@ public final class ModConfig {
         try {
             properties = StrictProperties.parse(text);
         } catch (IllegalArgumentException e) {
-            throw new ModConfigException("invalid properties syntax: " + e.getMessage(), e);
+            throw new IOException("invalid properties syntax: " + e.getMessage(), e);
         }
 
         Map<String, String> values = new HashMap<>();
         for (String key : properties.stringPropertyNames()) {
             if (!KNOWN_KEYS.contains(key)) {
-                throw new ModConfigException("unknown config key: " + key);
+                throw new IOException("unknown config key: " + key);
             }
             values.put(key, properties.getProperty(key));
         }
@@ -181,15 +178,15 @@ public final class ModConfig {
         return new ModConfig(enabled, missingBinary, listenPort, dnsFilterCheck, overrides);
     }
 
-    private static String decodeUtf8(byte[] bytes) throws ModConfigException {
+    private static String decodeUtf8(byte[] bytes) throws IOException {
         try {
             return Utf8.decode(bytes);
         } catch (CharacterCodingException e) {
-            throw new ModConfigException("config file is not valid UTF-8", e);
+            throw new IOException("config file is not valid UTF-8", e);
         }
     }
 
-    private static boolean parseBoolean(String key, String raw) throws ModConfigException {
+    private static boolean parseBoolean(String key, String raw) throws IOException {
         String value = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
         if (value.equals("true")) {
             return true;
@@ -197,44 +194,44 @@ public final class ModConfig {
         if (value.equals("false")) {
             return false;
         }
-        throw new ModConfigException(key + " must be true or false");
+        throw new IOException(key + " must be true or false");
     }
 
-    private static MissingBinaryAction parseMissingBinary(String raw) throws ModConfigException {
+    private static MissingBinaryAction parseMissingBinary(String raw) throws IOException {
         String value = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
         return switch (value) {
             case "ask" -> MissingBinaryAction.ASK;
             case "allow" -> MissingBinaryAction.ALLOW;
             case "deny" -> MissingBinaryAction.DENY;
-            default -> throw new ModConfigException("missingBinary must be ask, allow, or deny");
+            default -> throw new IOException("missingBinary must be ask, allow, or deny");
         };
     }
 
-    private static int parseListenPort(String raw) throws ModConfigException {
+    private static int parseListenPort(String raw) throws IOException {
         String value = raw == null ? "" : raw.trim();
         if (value.isEmpty() || !value.matches("[0-9]+")) {
-            throw new ModConfigException("headless.listenPort must be an integer from 1 to 65535");
+            throw new IOException("headless.listenPort must be an integer from 1 to 65535");
         }
         int port;
         try {
             port = Integer.parseInt(value);
         } catch (NumberFormatException e) {
-            throw new ModConfigException("headless.listenPort must be an integer from 1 to 65535", e);
+            throw new IOException("headless.listenPort must be an integer from 1 to 65535", e);
         }
         if (port < 1 || port > 65535) {
-            throw new ModConfigException("headless.listenPort must be an integer from 1 to 65535");
+            throw new IOException("headless.listenPort must be an integer from 1 to 65535");
         }
         return port;
     }
 
-    private static long parseLong(String key, String raw) throws ModConfigException {
+    private static long parseLong(String key, String raw) throws IOException {
         if (!raw.matches("-?[0-9]+")) {
-            throw new ModConfigException(key + " must be an integer");
+            throw new IOException(key + " must be an integer");
         }
         try {
             return Long.parseLong(raw);
         } catch (NumberFormatException e) {
-            throw new ModConfigException(key + " is out of range", e);
+            throw new IOException(key + " is out of range", e);
         }
     }
 
@@ -264,10 +261,6 @@ public final class ModConfig {
 
     public boolean dnsFilterCheck() {
         return dnsFilterCheck;
-    }
-
-    public Map<String, Object> overrides() {
-        return overrides;
     }
 
     public String overridesJson() {

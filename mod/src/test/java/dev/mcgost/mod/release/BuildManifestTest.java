@@ -1,11 +1,12 @@
 package dev.mcgost.mod.release;
 
-import dev.mcgost.mod.testing.TestReleaseFixtures;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.mcgost.mod.testing.TestReleaseFixtures;
+import java.io.IOException;
 import org.junit.jupiter.api.Test;
 
 class BuildManifestTest {
@@ -37,7 +38,7 @@ class BuildManifestTest {
         assertEquals(TestReleaseFixtures.RELEASE_TAG, manifest.releaseTag());
         assertEquals(TestReleaseFixtures.defaultChecksums(), manifest.checksums());
         assertEquals(6, manifest.checksums().size());
-        assertTrue(manifest.hasPlatform(TargetPlatform.detect("Linux", "x86_64")));
+        assertTrue(manifest.checksum(TargetPlatform.detect("Linux", "x86_64")) != null);
     }
 
     @Test
@@ -47,27 +48,27 @@ class BuildManifestTest {
                         + TestReleaseFixtures.defaultChecksum(TestReleaseFixtures.DARWIN_ARM64.key())
                         + "\n",
                 "");
-        assertThrows(ManifestException.class, () -> BuildManifest.parse(missing));
+        assertThrows(IOException.class, () -> BuildManifest.parse(missing));
 
         String unknown = VALID + "sha256.desktop.linux.amd64="
                 + TestReleaseFixtures.defaultChecksum(TestReleaseFixtures.LINUX_AMD64.key()) + "\n";
-        assertThrows(ManifestException.class, () -> BuildManifest.parse(unknown));
+        assertThrows(IOException.class, () -> BuildManifest.parse(unknown));
 
         String extra = VALID + "other=value\n";
-        assertThrows(ManifestException.class, () -> BuildManifest.parse(extra));
+        assertThrows(IOException.class, () -> BuildManifest.parse(extra));
 
         String duplicate = VALID + "releaseTag=" + TestReleaseFixtures.RELEASE_TAG + "\n";
-        assertThrows(ManifestException.class, () -> BuildManifest.parse(duplicate));
+        assertThrows(IOException.class, () -> BuildManifest.parse(duplicate));
     }
 
     @Test
     void rejectsInvalidChecksums() {
         String linuxKey = "sha256.linux.amd64=" + TestReleaseFixtures.defaultChecksum(TestReleaseFixtures.LINUX_AMD64.key());
-        assertThrows(ManifestException.class,
+        assertThrows(IOException.class,
                 () -> BuildManifest.parse(VALID.replace(linuxKey, "sha256.linux.amd64=1234")));
-        assertThrows(ManifestException.class,
+        assertThrows(IOException.class,
                 () -> BuildManifest.parse(VALID.replace(linuxKey, "sha256.linux.amd64=" + "A".repeat(64))));
-        assertThrows(ManifestException.class,
+        assertThrows(IOException.class,
                 () -> BuildManifest.parse(VALID.replace(linuxKey, "sha256.linux.amd64=" + "z".repeat(64))));
     }
 
@@ -86,23 +87,23 @@ class BuildManifestTest {
         };
         for (String url : badUrls) {
             String text = VALID.replace(TestReleaseFixtures.BASE_URL, url);
-            assertThrows(ManifestException.class, () -> BuildManifest.parse(text), url);
+            assertThrows(IOException.class, () -> BuildManifest.parse(text), url);
         }
     }
 
     @Test
     void rejectsInvalidReleaseTags() {
-        assertThrows(ManifestException.class,
+        assertThrows(IOException.class,
                 () -> BuildManifest.parse(VALID.replace(
                         "releaseTag=" + TestReleaseFixtures.RELEASE_TAG, "releaseTag=../v1.2.3")));
-        assertThrows(ManifestException.class,
+        assertThrows(IOException.class,
                 () -> BuildManifest.parse(VALID.replaceAll("(?m)^releaseTag=.*$", "releaseTag=")));
     }
 
     @Test
     void boundsManifestSize() {
         String oversized = VALID + "#".repeat(BuildManifest.MAX_MANIFEST_BYTES);
-        assertThrows(ManifestException.class, () -> BuildManifest.parse(oversized));
+        assertThrows(IOException.class, () -> BuildManifest.parse(oversized));
     }
 
     @Test

@@ -3,7 +3,6 @@ package dev.mcgost.mod.launch;
 import dev.mcgost.mod.install.BinaryInstaller;
 import dev.mcgost.mod.logging.ModLog;
 import dev.mcgost.mod.release.BuildManifest;
-import dev.mcgost.mod.release.ManifestException;
 import dev.mcgost.mod.release.TargetPlatform;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -75,7 +74,7 @@ public final class MissingBinaryNotice {
         Objects.requireNonNull(configFile, "configFile");
         String expected = manifest.checksum(platform);
         if (expected == null) {
-            throw new ManifestException("manifest has no checksum for platform " + platform.key());
+            throw new IOException("manifest has no checksum for platform " + platform.key());
         }
         String reason = switch (inspection.state()) {
             case MISSING -> "not found in cache";

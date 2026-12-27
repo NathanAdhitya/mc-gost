@@ -29,7 +29,7 @@ public final class CachePaths {
             Path xdgCacheHome = absoluteEnvPath(env, "XDG_CACHE_HOME");
             return xdgCacheHome != null ? xdgCacheHome : Paths.get(userHome, ".cache");
         }
-        throw new UnsupportedPlatformException("Unsupported operating system: " + osName);
+        throw new IOException("Unsupported operating system: " + osName);
     }
 
     private static Path absoluteEnvPath(Map<String, String> env, String name) {

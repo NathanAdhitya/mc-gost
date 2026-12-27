@@ -43,34 +43,34 @@ public final class BuildManifest {
     public static BuildManifest loadDefault() throws IOException {
         ClassLoader loader = BuildManifest.class.getClassLoader();
         if (loader == null) {
-            throw new ManifestException("class loader is not available");
+            throw new IOException("class loader is not available");
         }
         InputStream in = loader.getResourceAsStream(RESOURCE_NAME);
         if (in == null) {
-            throw new ManifestException("missing embedded " + RESOURCE_NAME);
+            throw new IOException("missing embedded " + RESOURCE_NAME);
         }
         byte[] bytes;
         try (InputStream stream = in) {
             bytes = stream.readNBytes(MAX_MANIFEST_BYTES + 1);
         }
         if (bytes.length > MAX_MANIFEST_BYTES) {
-            throw new ManifestException("embedded manifest exceeds " + MAX_MANIFEST_BYTES + " bytes");
+            throw new IOException("embedded manifest exceeds " + MAX_MANIFEST_BYTES + " bytes");
         }
         return parse(decodeUtf8(bytes));
     }
 
     public static BuildManifest parse(String text) throws IOException {
         if (text == null) {
-            throw new ManifestException("manifest is missing");
+            throw new IOException("manifest is missing");
         }
         if (text.getBytes(StandardCharsets.UTF_8).length > MAX_MANIFEST_BYTES) {
-            throw new ManifestException("embedded manifest exceeds " + MAX_MANIFEST_BYTES + " bytes");
+            throw new IOException("embedded manifest exceeds " + MAX_MANIFEST_BYTES + " bytes");
         }
         StrictProperties properties;
         try {
             properties = StrictProperties.parse(text);
         } catch (IllegalArgumentException e) {
-            throw new ManifestException("invalid manifest syntax: " + e.getMessage(), e);
+            throw new IOException("invalid manifest syntax: " + e.getMessage(), e);
         }
 
         Set<String> expected = new HashSet<>();
@@ -83,19 +83,19 @@ public final class BuildManifest {
         Map<String, String> values = new LinkedHashMap<>();
         for (String key : properties.stringPropertyNames()) {
             if (!expected.contains(key)) {
-                throw new ManifestException("unexpected manifest key: " + key);
+                throw new IOException("unexpected manifest key: " + key);
             }
             values.put(key, properties.getProperty(key).trim());
         }
         for (String key : expected) {
             if (!values.containsKey(key)) {
-                throw new ManifestException("missing manifest key: " + key);
+                throw new IOException("missing manifest key: " + key);
             }
         }
 
         String releaseTag = values.get("releaseTag");
         if (!TAG_PATTERN.matcher(releaseTag).matches()) {
-            throw new ManifestException("invalid release tag in manifest");
+            throw new IOException("invalid release tag in manifest");
         }
         String baseUrl = values.get("baseUrl");
         validateBaseUrl(baseUrl, releaseTag);
@@ -104,46 +104,46 @@ public final class BuildManifest {
         for (String key : PLATFORM_KEYS) {
             String value = values.get("sha256." + key);
             if (!Sha256.isValidHex(value)) {
-                throw new ManifestException("invalid SHA-256 value for " + key);
+                throw new IOException("invalid SHA-256 value for " + key);
             }
             checksums.put(key, value);
         }
         return new BuildManifest(releaseTag, baseUrl, checksums);
     }
 
-    private static String decodeUtf8(byte[] bytes) throws ManifestException {
+    private static String decodeUtf8(byte[] bytes) throws IOException {
         try {
             return Utf8.decode(bytes);
         } catch (CharacterCodingException e) {
-            throw new ManifestException("embedded manifest is not valid UTF-8", e);
+            throw new IOException("embedded manifest is not valid UTF-8", e);
         }
     }
 
-    private static void validateBaseUrl(String baseUrl, String releaseTag) throws ManifestException {
+    private static void validateBaseUrl(String baseUrl, String releaseTag) throws IOException {
         URI uri;
         try {
             uri = new URI(baseUrl);
         } catch (URISyntaxException e) {
-            throw new ManifestException("invalid manifest base URL", e);
+            throw new IOException("invalid manifest base URL", e);
         }
         if (!"https".equalsIgnoreCase(uri.getScheme())) {
-            throw new ManifestException("manifest base URL must use HTTPS");
+            throw new IOException("manifest base URL must use HTTPS");
         }
         if (uri.getRawUserInfo() != null) {
-            throw new ManifestException("manifest base URL must not contain user info");
+            throw new IOException("manifest base URL must not contain user info");
         }
         if (uri.getHost() == null || !uri.getHost().equalsIgnoreCase("github.com")) {
-            throw new ManifestException("manifest base URL must point to github.com");
+            throw new IOException("manifest base URL must point to github.com");
         }
         if (uri.getPort() != -1 && uri.getPort() != 443) {
-            throw new ManifestException("manifest base URL must use port 443");
+            throw new IOException("manifest base URL must use port 443");
         }
         if (uri.getRawQuery() != null || uri.getRawFragment() != null) {
-            throw new ManifestException("manifest base URL must not contain a query or fragment");
+            throw new IOException("manifest base URL must not contain a query or fragment");
         }
         String path = uri.getRawPath();
         if (path == null || !path.startsWith("/")) {
-            throw new ManifestException("manifest base URL is missing its release path");
+            throw new IOException("manifest base URL is missing its release path");
         }
         String[] parts = path.substring(1).split("/", -1);
         if (parts.length != 5
@@ -152,7 +152,7 @@ public final class BuildManifest {
                 || !parts[2].equals("releases")
                 || !parts[3].equals("download")
                 || !parts[4].equals(releaseTag)) {
-            throw new ManifestException("manifest base URL is not the pinned GitHub release URL");
+            throw new IOException("manifest base URL is not the pinned GitHub release URL");
         }
     }
 
@@ -168,22 +168,18 @@ public final class BuildManifest {
         return checksums;
     }
 
-    public boolean hasPlatform(TargetPlatform platform) {
-        return checksums.containsKey(platform.key());
-    }
-
     public String checksum(TargetPlatform platform) {
         return checksums.get(platform.key());
     }
 
     public URI downloadUrl(TargetPlatform platform) throws IOException {
         if (!checksums.containsKey(platform.key())) {
-            throw new ManifestException("manifest has no checksum for platform " + platform.key());
+            throw new IOException("manifest has no checksum for platform " + platform.key());
         }
         try {
             return new URI(baseUrl + "/" + platform.assetName());
         } catch (URISyntaxException e) {
-            throw new ManifestException("could not build download URL", e);
+            throw new IOException("could not build download URL", e);
         }
     }
 }

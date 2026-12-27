@@ -5,7 +5,6 @@ import dev.mcgost.mod.download.DownloadResult;
 import dev.mcgost.mod.download.Downloader;
 import dev.mcgost.mod.logging.ModLog;
 import dev.mcgost.mod.release.BuildManifest;
-import dev.mcgost.mod.release.ManifestException;
 import dev.mcgost.mod.release.TargetPlatform;
 import dev.mcgost.mod.util.Sha256;
 import java.io.IOException;
@@ -80,7 +79,7 @@ public final class BinaryInstaller {
         Objects.requireNonNull(cacheRoot, "cacheRoot");
         String expected = manifest.checksum(platform);
         if (expected == null) {
-            throw new ManifestException("manifest has no checksum for platform " + platform.key());
+            throw new IOException("manifest has no checksum for platform " + platform.key());
         }
         String assetName = platform.assetName();
         Path directory = cacheRoot.resolve("mc-gost").resolve(manifest.releaseTag()).resolve(expected);
@@ -181,7 +180,7 @@ public final class BinaryInstaller {
                 throw new IOException("downloaded binary exceeds maximum size of " + MAX_BINARY_BYTES + " bytes");
             }
             if (!expected.equals(result.sha256())) {
-                throw new ChecksumMismatchException("downloaded binary SHA-256 mismatch for " + url
+                throw new IOException("downloaded binary SHA-256 mismatch for " + url
                         + " (expected " + expected + ", got " + result.sha256() + ")");
             }
             long actualSize = Files.size(temp);
@@ -193,7 +192,7 @@ public final class BinaryInstaller {
             }
             String actualSha = Sha256.file(temp);
             if (!expected.equals(actualSha)) {
-                throw new ChecksumMismatchException("downloaded file SHA-256 mismatch for " + url
+                throw new IOException("downloaded file SHA-256 mismatch for " + url
                         + " (expected " + expected + ", got " + actualSha + ")");
             }
             makeOwnerExecutable(temp);

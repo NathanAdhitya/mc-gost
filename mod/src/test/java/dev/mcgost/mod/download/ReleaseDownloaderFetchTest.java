@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import dev.mcgost.mod.testing.TestReleaseFixtures;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetAddress;
@@ -15,9 +16,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.time.Duration;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -29,7 +28,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-class JdkHttpFetcherTest {
+class ReleaseDownloaderFetchTest {
     @TempDir
     Path tempDir;
 
@@ -110,9 +109,9 @@ class JdkHttpFetcherTest {
     @Test
     void streamsBodyToDestinationAndHashesIt() throws Exception {
         Path destination = tempDir.resolve("body.bin");
-        JdkHttpFetcher fetcher = new JdkHttpFetcher();
+        ReleaseDownloader fetcher = ReleaseDownloader.createDefault();
         List<long[]> progress = new CopyOnWriteArrayList<>();
-        FetchResponse response = fetcher.fetch(
+        ReleaseDownloader.Response response = fetcher.fetchOnce(
                 base.resolve("/ok"),
                 destination,
                 1024,
@@ -121,7 +120,7 @@ class JdkHttpFetcherTest {
 
         assertEquals(200, response.statusCode());
         assertEquals(11, response.size());
-        assertEquals(sha256("hello world".getBytes(StandardCharsets.UTF_8)), response.sha256());
+        assertEquals(TestReleaseFixtures.sha256Hex("hello world".getBytes(StandardCharsets.UTF_8)), response.sha256());
         assertEquals("hello world", Files.readString(destination, StandardCharsets.UTF_8));
         assertEquals(11, progress.get(progress.size() - 1)[0]);
         assertEquals(11, progress.get(progress.size() - 1)[1]);
@@ -131,7 +130,7 @@ class JdkHttpFetcherTest {
     void streamsChunkedBodyWithoutContentLength() throws Exception {
         Path destination = tempDir.resolve("chunked.bin");
         List<long[]> progress = new CopyOnWriteArrayList<>();
-        FetchResponse response = new JdkHttpFetcher().fetch(
+        ReleaseDownloader.Response response = ReleaseDownloader.createDefault().fetchOnce(
                 base.resolve("/chunked"),
                 destination,
                 1024,
@@ -147,7 +146,7 @@ class JdkHttpFetcherTest {
     @Test
     void returnsRedirectMetadataWithoutFollowing() throws Exception {
         Path destination = tempDir.resolve("redirect.bin");
-        FetchResponse response = new JdkHttpFetcher().fetch(
+        ReleaseDownloader.Response response = ReleaseDownloader.createDefault().fetchOnce(
                 base.resolve("/redirect"), destination, 1024, Duration.ofSeconds(5), DownloadProgress.NONE);
         assertEquals(302, response.statusCode());
         assertEquals("/ok", response.location());
@@ -156,7 +155,7 @@ class JdkHttpFetcherTest {
 
     @Test
     void returnsNonSuccessStatus() throws Exception {
-        FetchResponse response = new JdkHttpFetcher().fetch(
+        ReleaseDownloader.Response response = ReleaseDownloader.createDefault().fetchOnce(
                 base.resolve("/missing"), tempDir.resolve("missing.bin"), 1024, Duration.ofSeconds(5), DownloadProgress.NONE);
         assertEquals(404, response.statusCode());
     }
@@ -166,7 +165,7 @@ class JdkHttpFetcherTest {
         Path declared = tempDir.resolve("declared.bin");
         IOException declaredError = assertThrows(
                 IOException.class,
-                () -> new JdkHttpFetcher().fetch(
+                () -> ReleaseDownloader.createDefault().fetchOnce(
                         base.resolve("/too-large"), declared, 512, Duration.ofSeconds(5), DownloadProgress.NONE));
         assertTrue(declaredError.getMessage().contains("exceeds"));
         assertFalse(Files.exists(declared));
@@ -174,7 +173,7 @@ class JdkHttpFetcherTest {
         Path chunked = tempDir.resolve("chunked-large.bin");
         IOException chunkedError = assertThrows(
                 IOException.class,
-                () -> new JdkHttpFetcher().fetch(
+                () -> ReleaseDownloader.createDefault().fetchOnce(
                         base.resolve("/chunked-too-large"), chunked, 512, Duration.ofSeconds(5), DownloadProgress.NONE));
         assertTrue(chunkedError.getMessage().contains("exceeds"));
     }
@@ -184,7 +183,7 @@ class JdkHttpFetcherTest {
         long started = System.nanoTime();
         IOException error = assertThrows(
                 IOException.class,
-                () -> new JdkHttpFetcher().fetch(
+                () -> ReleaseDownloader.createDefault().fetchOnce(
                         base.resolve("/slow"), tempDir.resolve("slow.bin"), 1024, Duration.ofMillis(100), DownloadProgress.NONE));
         long elapsedMillis = (System.nanoTime() - started) / 1_000_000L;
         assertTrue(error.getMessage().contains("timed out"));
@@ -197,7 +196,7 @@ class JdkHttpFetcherTest {
             Path destination = tempDir.resolve("invalid-timeout.bin");
             IOException error = assertThrows(
                     IOException.class,
-                    () -> new JdkHttpFetcher().fetch(
+                    () -> ReleaseDownloader.createDefault().fetchOnce(
                             base.resolve("/ok"), destination, 10, timeout, DownloadProgress.NONE));
             assertTrue(error.getMessage().contains("timeout"), error.getMessage());
             assertFalse(error.getMessage().contains("URL"), error.getMessage());
@@ -210,7 +209,7 @@ class JdkHttpFetcherTest {
         Path destination = tempDir.resolve("null-progress.bin");
         IOException error = assertThrows(
                 IOException.class,
-                () -> new JdkHttpFetcher().fetch(
+                () -> ReleaseDownloader.createDefault().fetchOnce(
                         base.resolve("/ok"), destination, 10, Duration.ofSeconds(5), null));
         assertTrue(error.getMessage().contains("progress"), error.getMessage());
         assertFalse(Files.exists(destination));
@@ -249,7 +248,7 @@ class JdkHttpFetcherTest {
         });
 
         Path destination = tempDir.resolve("stalled.bin");
-        JdkHttpFetcher fetcher = new JdkHttpFetcher();
+        ReleaseDownloader fetcher = ReleaseDownloader.createDefault();
         IOException[] failure = new IOException[1];
         Throwable[] unexpected = new Throwable[1];
         long[] elapsedNanos = new long[1];
@@ -257,7 +256,7 @@ class JdkHttpFetcherTest {
         Thread fetchThread = new Thread(() -> {
             long start = System.nanoTime();
             try {
-                fetcher.fetch(
+                fetcher.fetchOnce(
                         base.resolve("/stalled"),
                         destination,
                         4096,
@@ -298,9 +297,5 @@ class JdkHttpFetcherTest {
         assertEquals(sizeAfterReturn, Files.size(destination), "no writes may happen after fetch returns");
         Files.delete(destination);
         assertFalse(Files.exists(destination));
-    }
-
-    private static String sha256(byte[] data) throws Exception {
-        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
     }
 }

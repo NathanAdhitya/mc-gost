@@ -1,18 +1,18 @@
 package dev.mcgost.mod.install;
 
-import dev.mcgost.mod.download.DownloadProgress;
-import dev.mcgost.mod.download.DownloadResult;
-import dev.mcgost.mod.download.Downloader;
-import dev.mcgost.mod.release.BuildManifest;
-import dev.mcgost.mod.release.ManifestException;
-import dev.mcgost.mod.release.TargetPlatform;
-import dev.mcgost.mod.testing.TestLog;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.mcgost.mod.download.DownloadProgress;
+import dev.mcgost.mod.download.DownloadResult;
+import dev.mcgost.mod.download.Downloader;
+import dev.mcgost.mod.release.BuildManifest;
+import dev.mcgost.mod.release.TargetPlatform;
+import dev.mcgost.mod.testing.TestLog;
+import dev.mcgost.mod.testing.TestReleaseFixtures;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -21,11 +21,10 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.EnumSet;
-import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -39,7 +38,6 @@ import org.junit.jupiter.api.io.TempDir;
 
 class BinaryInstallerTest {
     private static final TargetPlatform LINUX = new TargetPlatform("linux", "amd64");
-    private static final String ZERO_SHA = "0".repeat(64);
     private static final String BINARY_CONTENT = "#!/bin/sh\nexit 0\n";
 
     @TempDir
@@ -48,7 +46,7 @@ class BinaryInstallerTest {
     @Test
     void installsVerifiedBinaryWithTemporaryFileAndAtomicMove() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         FakeDownloader downloader = new FakeDownloader(data, sha);
         BinaryInstaller installer = installer(downloader);
@@ -81,7 +79,7 @@ class BinaryInstallerTest {
     @Test
     void cacheHitVerifiesAndDoesNotDownloadAgain() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         Path cache = tempDir.resolve("cache");
 
@@ -97,7 +95,7 @@ class BinaryInstallerTest {
     @Test
     void cacheHitRestoresOwnerExecutePermission() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         Path cache = tempDir.resolve("cache");
         Path installed = installer(new FakeDownloader(data, sha)).install(manifest, LINUX, cache);
@@ -121,7 +119,7 @@ class BinaryInstallerTest {
     @Test
     void inspectReportsMissingWithoutDownloading() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         Path cache = tempDir.resolve("cache");
         Path target = cache.resolve("mc-gost/v1.2.3/" + sha + "/mc-gost-headless-linux-amd64");
@@ -139,7 +137,7 @@ class BinaryInstallerTest {
     @Test
     void inspectVerifiesCachedBinaryWithoutDownloading() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         Path cache = tempDir.resolve("cache");
         Path installed = installer(new FakeDownloader(data, sha)).install(manifest, LINUX, cache);
@@ -157,7 +155,7 @@ class BinaryInstallerTest {
     @Test
     void inspectReportsInvalidCachedFileAndLeavesItUntouched() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         Path cache = tempDir.resolve("cache");
         Path installed = installer(new FakeDownloader(data, sha)).install(manifest, LINUX, cache);
@@ -177,7 +175,7 @@ class BinaryInstallerTest {
     @Test
     void corruptCachedFileIsRepaired() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         Path cache = tempDir.resolve("cache");
 
@@ -195,14 +193,14 @@ class BinaryInstallerTest {
     void checksumMismatchNeverInstallsOrLeavesTempFile() throws Exception {
         byte[] original = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
         byte[] tampered = "malicious".getBytes(StandardCharsets.UTF_8);
-        String expected = sha256(original);
+        String expected = TestReleaseFixtures.sha256Hex(original);
         BuildManifest manifest = manifest("v1.2.3", expected);
         Path cache = tempDir.resolve("cache");
 
         // The downloader claims the expected digest but writes different bytes.
         FakeDownloader lying = new FakeDownloader(tampered, expected);
         assertThrows(
-                ChecksumMismatchException.class,
+                IOException.class,
                 () -> installer(lying).install(manifest, LINUX, cache));
 
         Path targetDir = cache.resolve("mc-gost/v1.2.3/" + expected);
@@ -217,11 +215,11 @@ class BinaryInstallerTest {
     @Test
     void reportedDigestMismatchNeverInstalls() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String expected = sha256(data);
+        String expected = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", expected);
         FakeDownloader wrongDigest = new FakeDownloader(data, "f".repeat(64));
         assertThrows(
-                ChecksumMismatchException.class,
+                IOException.class,
                 () -> installer(wrongDigest).install(manifest, LINUX, tempDir.resolve("cache")));
         assertFalse(Files.exists(tempDir.resolve("cache/mc-gost/v1.2.3/" + expected + "/mc-gost-headless-linux-amd64")));
     }
@@ -246,7 +244,7 @@ class BinaryInstallerTest {
     @Test
     void timeoutFailureCleansTempFileAndDoesNotInstall() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String expected = sha256(data);
+        String expected = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", expected);
         FakeDownloader timedOut = new FakeDownloader(
                 data, expected, new IOException("download timed out"));
@@ -265,7 +263,7 @@ class BinaryInstallerTest {
     @Test
     void cacheKeyIncludesReleaseTagAndChecksum() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest firstManifest = manifest("v1.2.3", sha);
         BuildManifest secondManifest = manifest("v1.2.4", sha);
         Path cache = tempDir.resolve("cache");
@@ -283,7 +281,7 @@ class BinaryInstallerTest {
     @Test
     void serializesConcurrentInstallsWithFileLock() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         Path cache = tempDir.resolve("cache");
 
@@ -312,18 +310,18 @@ class BinaryInstallerTest {
     @Test
     void rejectsUnsupportedPlatform() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         FakeDownloader downloader = new FakeDownloader(data, sha);
-        ManifestException error = assertThrows(
-                ManifestException.class,
+        IOException error = assertThrows(
+                IOException.class,
                 () -> installer(downloader)
                         .install(manifest, new TargetPlatform("freebsd", "amd64"), tempDir.resolve("cache")));
         assertTrue(error.getMessage().contains("freebsd.amd64"));
         assertEquals(0, downloader.calls.get());
 
         assertThrows(
-                ManifestException.class,
+                IOException.class,
                 () -> installer(new FakeDownloader(data, sha))
                         .inspect(manifest, new TargetPlatform("freebsd", "amd64"), tempDir.resolve("cache")));
     }
@@ -331,7 +329,7 @@ class BinaryInstallerTest {
     @Test
     void rejectsSymlinkedCacheEntry() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         Path cache = tempDir.resolve("cache");
         Path targetDir = cache.resolve("mc-gost/v1.2.3/" + sha);
@@ -356,7 +354,7 @@ class BinaryInstallerTest {
     @Test
     void logsExpectedCachePathAndDownloadUrlOnCacheMiss() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         TestLog log = new TestLog();
         Path cache = tempDir.resolve("cache");
@@ -378,7 +376,7 @@ class BinaryInstallerTest {
     @Test
     void logsDownloadProgressAtTenPercentSteps() throws Exception {
         byte[] data = new byte[100];
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         TestLog log = new TestLog();
         Path cache = tempDir.resolve("cache");
@@ -413,7 +411,7 @@ class BinaryInstallerTest {
     @Test
     void logsVerifiedCacheHitWithoutDownloading() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         Path cache = tempDir.resolve("cache");
         Path installed = new BinaryInstaller(new FakeDownloader(data, sha), new TestLog())
@@ -434,7 +432,7 @@ class BinaryInstallerTest {
     @Test
     void logsWarningWhenCachedBinaryFailsVerification() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         Path cache = tempDir.resolve("cache");
         Path installed = new BinaryInstaller(new FakeDownloader(data, sha), new TestLog())
@@ -457,7 +455,7 @@ class BinaryInstallerTest {
     @Test
     void downloadFailureReportsExpectedPathAndDownloadUrl() throws Exception {
         byte[] data = BINARY_CONTENT.getBytes(StandardCharsets.UTF_8);
-        String sha = sha256(data);
+        String sha = TestReleaseFixtures.sha256Hex(data);
         BuildManifest manifest = manifest("v1.2.3", sha);
         Path cache = tempDir.resolve("cache");
         Path target = cache.resolve("mc-gost/v1.2.3/" + sha + "/mc-gost-headless-linux-amd64");
@@ -477,22 +475,8 @@ class BinaryInstallerTest {
     }
 
     private static BuildManifest manifest(String tag, String linuxAmd64Sha) throws IOException {
-        String text = String.join(
-                "\n",
-                "releaseTag=" + tag,
-                "baseUrl=https://github.com/NathanAdhitya/mc-gost/releases/download/" + tag,
-                "sha256.linux.amd64=" + linuxAmd64Sha,
-                "sha256.linux.arm64=" + ZERO_SHA,
-                "sha256.windows.amd64=" + ZERO_SHA,
-                "sha256.windows.arm64=" + ZERO_SHA,
-                "sha256.darwin.amd64=" + ZERO_SHA,
-                "sha256.darwin.arm64=" + ZERO_SHA,
-                "");
-        return BuildManifest.parse(text);
-    }
-
-    static String sha256(byte[] data) throws Exception {
-        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+        return BuildManifest.parse(
+                TestReleaseFixtures.manifestText(tag, Map.of("linux.amd64", linuxAmd64Sha)));
     }
 
     private static final class FakeDownloader implements Downloader {

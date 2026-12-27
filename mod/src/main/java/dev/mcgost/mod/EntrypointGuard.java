@@ -1,7 +1,6 @@
 package dev.mcgost.mod;
 
 import dev.mcgost.mod.logging.ModLog;
-import dev.mcgost.mod.logging.ModLogs;
 import dev.mcgost.mod.logging.StderrLog;
 
 /**
@@ -15,25 +14,13 @@ public final class EntrypointGuard {
         void run() throws Throwable;
     }
 
-    @FunctionalInterface
-    public interface LogSupplier {
-        ModLog get() throws Throwable;
-    }
-
     private EntrypointGuard() {}
 
     /** Acquires the default SLF4J logger inside the guard, then runs the action. */
     public static void run(ThrowingAction action) {
-        run(ModLogs::slf4j, action);
-    }
-
-    /** Acquires the logger through a supplier inside the guard, then runs the action. */
-    public static void run(LogSupplier logSupplier, ThrowingAction action) {
         ModLog log = null;
         try {
-            if (logSupplier != null) {
-                log = logSupplier.get();
-            }
+            log = ModLog.slf4j();
             action.run();
         } catch (Throwable t) {
             report(log, t);

@@ -1,10 +1,10 @@
 package dev.mcgost.mod.download;
 
-import dev.mcgost.mod.testing.TestReleaseFixtures;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.mcgost.mod.testing.TestReleaseFixtures;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Path;
@@ -24,9 +24,8 @@ class ReleaseDownloaderTest {
 
     @Test
     void urlPolicyAllowsOnlyHttpsGitHubHosts() throws Exception {
-        DownloadUrlPolicy policy = DownloadUrlPolicy.githubOnly();
-        policy.validate(START);
-        policy.validate(URI.create(
+        ReleaseDownloader.validateUrl(START);
+        ReleaseDownloader.validateUrl(URI.create(
                 "https://objects.githubusercontent.com/github-production-release-asset-123?X-Amz-Algorithm=AWS4"));
 
         String[] rejected = {
@@ -40,23 +39,19 @@ class ReleaseDownloaderTest {
             "/relative/file",
         };
         for (String url : rejected) {
-            assertThrows(IOException.class, () -> policy.validate(URI.create(url)), url);
+            assertThrows(IOException.class, () -> ReleaseDownloader.validateUrl(URI.create(url)), url);
         }
     }
 
     @Test
     void forwardsProgressFromFinalResponse() throws Exception {
         List<String> progress = new CopyOnWriteArrayList<>();
-        HttpFetcher fetcher = new HttpFetcher() {
-            @Override
-            public FetchResponse fetch(
-                    URI url, Path destination, long maxBytes, Duration timeout, DownloadProgress callback) {
-                callback.update(5, 10);
-                callback.update(10, 10);
-                return new FetchResponse(200, null, 10, DIGEST);
-            }
+        ReleaseDownloader.Fetcher fetcher = (url, destination, maxBytes, timeout, callback) -> {
+            callback.update(5, 10);
+            callback.update(10, 10);
+            return new ReleaseDownloader.Response(200, null, 10, DIGEST);
         };
-        ReleaseDownloader downloader = new ReleaseDownloader(fetcher, DownloadUrlPolicy.githubOnly());
+        ReleaseDownloader downloader = new ReleaseDownloader(fetcher);
 
         DownloadResult result = downloader.download(
                 START,
@@ -72,8 +67,8 @@ class ReleaseDownloaderTest {
     @Test
     void succeedsWithVerifiedDigest() throws Exception {
         ReleaseDownloader downloader = new ReleaseDownloader(
-                (url, destination, maxBytes, timeout, progress) -> new FetchResponse(200, null, 123, DIGEST),
-                DownloadUrlPolicy.githubOnly());
+                (url, destination, maxBytes, timeout, progress) ->
+                        new ReleaseDownloader.Response(200, null, 123, DIGEST));
         DownloadResult result = downloader.download(START, tempDir.resolve("out"), 1024, Duration.ofSeconds(5));
         assertEquals(123, result.size());
         assertEquals(DIGEST, result.sha256());
@@ -86,14 +81,13 @@ class ReleaseDownloaderTest {
                 (url, destination, maxBytes, timeout, progress) -> {
                     requested.add(url);
                     if (url.getPath().endsWith("/start")) {
-                        return new FetchResponse(302, "/middle", 0, null);
+                        return new ReleaseDownloader.Response(302, "/middle", 0, null);
                     }
                     if (url.getPath().endsWith("/middle")) {
-                        return new FetchResponse(301, "https://github.com/final", 0, null);
+                        return new ReleaseDownloader.Response(301, "https://github.com/final", 0, null);
                     }
-                    return new FetchResponse(200, null, 10, DIGEST);
-                },
-                DownloadUrlPolicy.githubOnly());
+                    return new ReleaseDownloader.Response(200, null, 10, DIGEST);
+                });
 
         DownloadResult result = downloader.download(
                 URI.create("https://github.com/NathanAdhitya/mc-gost/releases/download/v1.2.3/start"),
@@ -109,12 +103,10 @@ class ReleaseDownloaderTest {
     @Test
     void rejectsTooManyRedirects() {
         AtomicInteger calls = new AtomicInteger();
-        ReleaseDownloader downloader = new ReleaseDownloader(
-                (url, destination, maxBytes, timeout, progress) -> {
-                    calls.incrementAndGet();
-                    return new FetchResponse(302, "/loop", 0, null);
-                },
-                DownloadUrlPolicy.githubOnly());
+        ReleaseDownloader downloader = new ReleaseDownloader((url, destination, maxBytes, timeout, progress) -> {
+            calls.incrementAndGet();
+            return new ReleaseDownloader.Response(302, "/loop", 0, null);
+        });
         IOException error = assertThrows(
                 IOException.class,
                 () -> downloader.download(START, tempDir.resolve("out"), 1024, Duration.ofSeconds(5)));
@@ -125,12 +117,10 @@ class ReleaseDownloaderTest {
     @Test
     void rejectsHttpDowngradeBeforeRequestingRedirectTarget() {
         List<URI> requested = new CopyOnWriteArrayList<>();
-        ReleaseDownloader downloader = new ReleaseDownloader(
-                (url, destination, maxBytes, timeout, progress) -> {
-                    requested.add(url);
-                    return new FetchResponse(302, "http://github.com/other", 0, null);
-                },
-                DownloadUrlPolicy.githubOnly());
+        ReleaseDownloader downloader = new ReleaseDownloader((url, destination, maxBytes, timeout, progress) -> {
+            requested.add(url);
+            return new ReleaseDownloader.Response(302, "http://github.com/other", 0, null);
+        });
         IOException error = assertThrows(
                 IOException.class,
                 () -> downloader.download(START, tempDir.resolve("out"), 1024, Duration.ofSeconds(5)));
@@ -140,18 +130,15 @@ class ReleaseDownloaderTest {
 
     @Test
     void rejectsForeignRedirectHostAndMissingLocation() {
-        ReleaseDownloader foreign = new ReleaseDownloader(
-                (url, destination, maxBytes, timeout, progress) ->
-                        new FetchResponse(302, "https://evil.example/file", 0, null),
-                DownloadUrlPolicy.githubOnly());
+        ReleaseDownloader foreign = new ReleaseDownloader((url, destination, maxBytes, timeout, progress) ->
+                new ReleaseDownloader.Response(302, "https://evil.example/file", 0, null));
         IOException hostError = assertThrows(
                 IOException.class,
                 () -> foreign.download(START, tempDir.resolve("out"), 1024, Duration.ofSeconds(5)));
         assertTrue(hostError.getMessage().contains("host"));
 
-        ReleaseDownloader missing = new ReleaseDownloader(
-                (url, destination, maxBytes, timeout, progress) -> new FetchResponse(302, null, 0, null),
-                DownloadUrlPolicy.githubOnly());
+        ReleaseDownloader missing = new ReleaseDownloader((url, destination, maxBytes, timeout, progress) ->
+                new ReleaseDownloader.Response(302, null, 0, null));
         IOException locationError = assertThrows(
                 IOException.class,
                 () -> missing.download(START, tempDir.resolve("out"), 1024, Duration.ofSeconds(5)));
@@ -160,17 +147,15 @@ class ReleaseDownloaderTest {
 
     @Test
     void rejectsNonSuccessStatusAndInvalidDigest() {
-        ReleaseDownloader notFound = new ReleaseDownloader(
-                (url, destination, maxBytes, timeout, progress) -> new FetchResponse(404, null, 0, null),
-                DownloadUrlPolicy.githubOnly());
+        ReleaseDownloader notFound = new ReleaseDownloader((url, destination, maxBytes, timeout, progress) ->
+                new ReleaseDownloader.Response(404, null, 0, null));
         IOException statusError = assertThrows(
                 IOException.class,
                 () -> notFound.download(START, tempDir.resolve("out"), 1024, Duration.ofSeconds(5)));
         assertTrue(statusError.getMessage().contains("404"));
 
-        ReleaseDownloader invalidDigest = new ReleaseDownloader(
-                (url, destination, maxBytes, timeout, progress) -> new FetchResponse(200, null, 1, "ABC"),
-                DownloadUrlPolicy.githubOnly());
+        ReleaseDownloader invalidDigest = new ReleaseDownloader((url, destination, maxBytes, timeout, progress) ->
+                new ReleaseDownloader.Response(200, null, 1, "ABC"));
         assertThrows(
                 IOException.class,
                 () -> invalidDigest.download(START, tempDir.resolve("out"), 1024, Duration.ofSeconds(5)));
@@ -178,23 +163,19 @@ class ReleaseDownloaderTest {
 
     @Test
     void rejectsMissingResponseAndExpiredDeadline() {
-        ReleaseDownloader nullResponse = new ReleaseDownloader(
-                (url, destination, maxBytes, timeout, progress) -> null,
-                DownloadUrlPolicy.githubOnly());
+        ReleaseDownloader nullResponse = new ReleaseDownloader((url, destination, maxBytes, timeout, progress) -> null);
         assertThrows(
                 IOException.class,
                 () -> nullResponse.download(START, tempDir.resolve("out"), 1024, Duration.ofSeconds(5)));
 
-        ReleaseDownloader slow = new ReleaseDownloader(
-                (url, destination, maxBytes, timeout, progress) -> {
-                    long started = System.nanoTime();
-                    long waitNanos = timeout.toNanos();
-                    while (System.nanoTime() - started < waitNanos) {
-                        Thread.onSpinWait();
-                    }
-                    return new FetchResponse(302, "/next", 0, null);
-                },
-                DownloadUrlPolicy.githubOnly());
+        ReleaseDownloader slow = new ReleaseDownloader((url, destination, maxBytes, timeout, progress) -> {
+            long started = System.nanoTime();
+            long waitNanos = timeout.toNanos();
+            while (System.nanoTime() - started < waitNanos) {
+                Thread.onSpinWait();
+            }
+            return new ReleaseDownloader.Response(302, "/next", 0, null);
+        });
         IOException timeoutError = assertThrows(
                 IOException.class,
                 () -> slow.download(START, tempDir.resolve("out"), 1024, Duration.ofMillis(10)));
