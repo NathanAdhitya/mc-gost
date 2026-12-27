@@ -49,11 +49,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
-          cache-dependency-path: |
-            mod/build.gradle
-            mod/settings.gradle
-            mod/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          # Open-source cache provider; saves Gradle User Home even on failed jobs.
+          cache-provider: basic
 
       - name: Frontend dependencies
         run: npm ci --prefix frontend

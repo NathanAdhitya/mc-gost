@@ -1393,7 +1393,9 @@ No archives, installers, or `.app` bundles.
 
 1. Ubuntu 24.04 runner.
 2. Setup Go 1.27.5, Node 26, JDK 21, and use the committed Gradle 9.9.4
-   wrapper distribution; enable Go, npm, and Gradle caches.
+   wrapper distribution; cache Go, npm, and Gradle User Home (including on
+   failed jobs). Resolve Maven Central through Google's mirror with Central
+   fallback and bounded retries.
 3. `npm ci`, generate Wails bindings, `npm run build` once.
 4. `go test ./internal/... ./e2e/...`; `go test -tags headless ./cmd/mc-gost`;
    Java mod unit tests.

@@ -23,7 +23,12 @@ base {
 }
 
 repositories {
-    mavenCentral()
+    // Google's Maven Central mirror: Maven Central rate-limits shared CI egress
+    // (HTTP 429), so keep Central only as a fallback below.
+    maven {
+        name = 'MavenCentralMirror'
+        url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+    }
     maven {
         name = 'Fabric'
         url = uri('https://maven.fabricmc.net/')
@@ -32,6 +37,7 @@ repositories {
         name = 'NeoForged'
         url = uri('https://maven.neoforged.net/releases')
     }
+    mavenCentral()
 }
 
 java {
