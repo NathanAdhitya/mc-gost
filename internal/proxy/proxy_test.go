@@ -8,11 +8,13 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"mc-gost/internal/config"
 	"mc-gost/internal/logging"
+	"mc-gost/internal/mcproto"
 )
 
 func TestSyntheticStatusFirstPing(t *testing.T) {
@@ -63,7 +65,7 @@ func TestSyntheticStatusFirstPing(t *testing.T) {
 	}
 
 	ping := []byte{0x01, 1, 2, 3, 4, 5, 6, 7, 8}
-	if err := writePacket(conn, ping); err != nil {
+	if err := mcproto.WriteFrame(conn, ping); err != nil {
 		t.Fatal(err)
 	}
 	pong := readTestPacket(t, br)
@@ -335,12 +337,18 @@ func (f *fakeDiscovery) Cached(string) (config.Config, bool) {
 
 type fakeTunnels struct {
 	queue chan net.Conn
+	dials atomic.Int32
+	wrap  func(net.Conn) net.Conn
 }
 
 func (f *fakeTunnels) Dial(context.Context, config.Config) (net.Conn, error) {
+	f.dials.Add(1)
 	client, server := net.Pipe()
 	if f.queue != nil {
 		f.queue <- server
+	}
+	if f.wrap != nil {
+		return f.wrap(client), nil
 	}
 	return client, nil
 }
@@ -390,22 +398,26 @@ func testConfig() config.Config {
 }
 
 func handshakeBytes(host string, protocol, state int32) []byte {
-	body := appendVarInt(nil, 0)
-	body = appendVarInt(body, int(protocol))
-	body = appendVarInt(body, len(host))
+	body := mcproto.AppendVarInt(nil, 0)
+	body = mcproto.AppendVarInt(body, protocol)
+	body = mcproto.AppendVarInt(body, int32(len(host)))
 	body = append(body, host...)
 	body = append(body, byte(25565>>8), byte(25565&0xff))
-	body = appendVarInt(body, int(state))
-	return append(appendVarInt(nil, len(body)), body...)
+	body = mcproto.AppendVarInt(body, state)
+	return append(mcproto.AppendVarInt(nil, int32(len(body))), body...)
 }
 
 func statusRequestBytes() []byte {
-	return []byte{0x01, 0x00}
+	return frameBytes([]byte{0x00})
+}
+
+func frameBytes(payload []byte) []byte {
+	return append(mcproto.AppendVarInt(nil, int32(len(payload))), payload...)
 }
 
 func readTestPacket(t *testing.T, br *bufio.Reader) []byte {
 	t.Helper()
-	payload, err := readPacket(br, 1<<16)
+	payload, err := mcproto.ReadFrame(br, 1<<16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +427,7 @@ func readTestPacket(t *testing.T, br *bufio.Reader) []byte {
 func readTestVarInt(t *testing.T, b []byte) (int32, int) {
 	t.Helper()
 	r := &sliceReader{b: b}
-	v, err := readVarInt(r)
+	v, err := mcproto.ReadVarInt(r)
 	if err != nil {
 		t.Fatal(err)
 	}

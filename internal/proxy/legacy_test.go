@@ -37,6 +37,44 @@ func TestLegacyPingForwardsCached(t *testing.T) {
 	}
 }
 
+func TestLegacyReplayWithReadAheadExactly(t *testing.T) {
+	cfg := testConfig()
+	disc := &fakeDiscovery{cached: &cfg}
+	tun := &fakeTunnels{queue: make(chan net.Conn, 1)}
+	s := startTestServer(t, Options{Discovery: disc, Tunnels: tun})
+	client := dialServer(t, s)
+	defer client.Close()
+
+	ping := legacyPing("mc.example.com", 25565)
+	marker := []byte("legacy-single-write-read-ahead")
+	all := append(append([]byte{}, ping...), marker...)
+	if _, err := client.Write(all); err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := waitTunnel(t, tun)
+	readExact(t, upstream, all)
+	expectNoMoreData(t, upstream)
+}
+
+func TestLegacyReplayWithReadAheadAndFragmentedWrites(t *testing.T) {
+	cfg := testConfig()
+	disc := &fakeDiscovery{cached: &cfg}
+	tun := &fakeTunnels{queue: make(chan net.Conn, 1)}
+	s := startTestServer(t, Options{Discovery: disc, Tunnels: tun})
+	client := dialServer(t, s)
+	defer client.Close()
+
+	ping := legacyPing("mc.example.com", 25565)
+	marker := []byte("legacy-read-ahead")
+	all := append(append([]byte{}, ping...), marker...)
+	writeFragmented(t, client, all)
+
+	upstream := waitTunnel(t, tun)
+	readExact(t, upstream, all)
+	expectNoMoreData(t, upstream)
+}
+
 func legacyPing(host string, port uint16) []byte {
 	channel := utf16.Encode([]rune("MC|PingHost"))
 	name := utf16.Encode([]rune(host))

@@ -23,21 +23,26 @@ const (
 	// MaxHost is the largest handshake host string accepted, in bytes,
 	// including Minecraft 26.4 query properties and forwarding data.
 	MaxHost = 1024
+	// MaxHandshakeBytes is the largest raw handshake ReadWithRaw can return:
+	// one MaxFrame payload plus its VarInt length prefix. Legacy 1.6 pings
+	// are smaller.
+	MaxHandshakeBytes = MaxFrame + MaxVarIntBytes
 
-	// maxVarIntBytes is the maximum Minecraft VarInt width.
-	maxVarIntBytes = 5
 	// maxLegacyHostUnits bounds a legacy 1.6 ping host in UTF-16 code units.
 	maxLegacyHostUnits = 255
 	// legacyPingPrefix starts a legacy 1.6 ping.
 	legacyPingPrefix = 0xfe
 	// legacyChannel is the 1.6 ping plugin channel.
 	legacyChannel = "MC|PingHost"
+	// maxLegacyPingBytes bounds the exact raw bytes of a legacy 1.6 ping:
+	// prefix, channel string, protocol byte, host string, and port.
+	maxLegacyPingBytes = 3 + 2 + len(legacyChannel)*2 + 1 + 2 + maxLegacyHostUnits*2 + 4
 )
 
 var (
-	errTruncated     = errors.New("mcproto: truncated handshake")
-	errVarIntTooLong = errors.New("mcproto: VarInt longer than 5 bytes")
-	errLegacyNoHost  = errors.New("mcproto: legacy ping has no host, cannot route")
+	errTruncated    = errors.New("mcproto: truncated handshake")
+	errLegacyNoHost = errors.New("mcproto: legacy ping has no host, cannot route")
+	errRawTooLarge  = errors.New("mcproto: handshake raw bytes exceed bound")
 )
 
 // Handshake is the routing information extracted from one client handshake.
@@ -63,40 +68,119 @@ type Handshake struct {
 
 // Read consumes exactly one modern Minecraft handshake frame or one
 // supported legacy 1.6 ping from br. It does not set deadlines and does
-// not replay bytes; the proxy records the underlying connection.
+// not replay bytes; callers that need exact replay bytes should use
+// ReadWithRaw.
 func Read(br *bufio.Reader) (*Handshake, error) {
+	hs, _, err := readHandshake(br, false)
+	return hs, err
+}
+
+// ReadWithRaw behaves like Read and also returns the exact raw bytes consumed
+// from br for the handshake, including the frame length prefix for modern
+// handshakes or the whole ping for legacy pings. Bytes left buffered in br
+// after the handshake are not included. The returned slice is bounded by
+// MaxHandshakeBytes.
+func ReadWithRaw(br *bufio.Reader) (*Handshake, []byte, error) {
+	return readHandshake(br, true)
+}
+
+func readHandshake(br *bufio.Reader, wantRaw bool) (*Handshake, []byte, error) {
 	// A legacy 1.6 ping always starts with FE 01 FA. A modern frame length
 	// VarInt can also start with FE 01 (frame length 254), but its next byte
 	// is the packet id 0x00, so requiring the third byte keeps 254-byte
 	// modern handshakes routable.
 	if head, _ := br.Peek(3); len(head) == 3 && head[0] == legacyPingPrefix && head[1] == 0x01 && head[2] == 0xfa {
-		return readLegacy(br)
+		return readLegacy(br, wantRaw)
 	}
-	return readModern(br)
+	return readModern(br, wantRaw)
+}
+
+// byteSource is the subset of *bufio.Reader the handshake parsers need. It
+// lets ReadWithRaw wrap the buffered reader while preserving its read-ahead.
+type byteSource interface {
+	io.Reader
+	io.ByteReader
+}
+
+// captureReader records every byte consumed through it, up to max.
+type captureReader struct {
+	src byteSource
+	raw []byte
+	max int
+}
+
+func newCaptureReader(src byteSource, max int) *captureReader {
+	return &captureReader{src: src, raw: make([]byte, 0, max), max: max}
+}
+
+func (c *captureReader) Read(p []byte) (int, error) {
+	n, err := c.src.Read(p)
+	if n > 0 {
+		if len(c.raw)+n > c.max {
+			return 0, errRawTooLarge
+		}
+		c.raw = append(c.raw, p[:n]...)
+	}
+	return n, err
+}
+
+func (c *captureReader) ReadByte() (byte, error) {
+	b, err := c.src.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	if len(c.raw) >= c.max {
+		return 0, errRawTooLarge
+	}
+	c.raw = append(c.raw, b)
+	return b, nil
+}
+
+// handshakeVarIntError restores the package prefix for shared wire VarInt
+// errors so handshake diagnostics stay unchanged.
+func handshakeVarIntError(err error) error {
+	if errors.Is(err, ErrVarIntTooLong) {
+		return fmt.Errorf("mcproto: %w", err)
+	}
+	return err
 }
 
 // readModern reads a VarInt length-prefixed packet frame and parses the
 // handshake payload inside it.
-func readModern(br *bufio.Reader) (*Handshake, error) {
-	frameLen, err := readVarInt(br)
+func readModern(br byteSource, wantRaw bool) (*Handshake, []byte, error) {
+	src := br
+	var capture *captureReader
+	if wantRaw {
+		capture = newCaptureReader(br, MaxHandshakeBytes)
+		src = capture
+	}
+
+	frameLen, err := ReadVarInt(src)
 	if err != nil {
-		return nil, fmt.Errorf("mcproto: frame length: %w", err)
+		return nil, nil, fmt.Errorf("mcproto: frame length: %w", handshakeVarIntError(err))
 	}
 	if frameLen <= 0 {
-		return nil, fmt.Errorf("mcproto: invalid frame length %d", frameLen)
+		return nil, nil, fmt.Errorf("mcproto: invalid frame length %d", frameLen)
 	}
 	if frameLen > MaxFrame {
-		return nil, fmt.Errorf("mcproto: frame length %d exceeds %d", frameLen, MaxFrame)
+		return nil, nil, fmt.Errorf("mcproto: frame length %d exceeds %d", frameLen, MaxFrame)
 	}
 
 	// A stack buffer keeps the peak heap allocation per handshake tiny. Only
-	// the returned strings survive this call.
+	// the returned strings and optional raw replay bytes survive this call.
 	var frame [MaxFrame]byte
 	body := frame[:frameLen]
-	if _, err := io.ReadFull(br, body); err != nil {
-		return nil, fmt.Errorf("mcproto: read frame: %w", err)
+	if _, err := io.ReadFull(src, body); err != nil {
+		return nil, nil, fmt.Errorf("mcproto: read frame: %w", err)
 	}
-	return parseModern(body)
+	hs, err := parseModern(body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if capture == nil {
+		return hs, nil, nil
+	}
+	return hs, capture.raw, nil
 }
 
 func parseModern(body []byte) (*Handshake, error) {
@@ -165,84 +249,75 @@ func parseModern(body []byte) (*Handshake, error) {
 	}, nil
 }
 
-// readVarInt decodes one Minecraft VarInt (at most 5 bytes).
-func readVarInt(r io.ByteReader) (int32, error) {
-	var value uint32
-	for i := 0; i < maxVarIntBytes; i++ {
-		b, err := r.ReadByte()
-		if err != nil {
-			return 0, err
-		}
-		value |= uint32(b&0x7f) << (7 * i)
-		if b&0x80 == 0 {
-			return int32(value), nil
-		}
-	}
-	return 0, errVarIntTooLong
-}
-
 // readLegacy parses the 1.6 ping:
 //
 //	0xFE 0x01 0xFA <channel length:u16be> <channel:utf16be>
 //	<protocol:u8> <host length:u16be> <host:utf16be> <port:i32be>
 //
 // Older FE pings carry no host and cannot be routed; they are errors.
-func readLegacy(br *bufio.Reader) (*Handshake, error) {
-	prefix, err := br.ReadByte()
+func readLegacy(br byteSource, wantRaw bool) (*Handshake, []byte, error) {
+	src := br
+	var capture *captureReader
+	if wantRaw {
+		capture = newCaptureReader(br, maxLegacyPingBytes)
+		src = capture
+	}
+
+	prefix, err := src.ReadByte()
 	if err != nil {
-		return nil, fmt.Errorf("mcproto: legacy ping: %w", err)
+		return nil, nil, fmt.Errorf("mcproto: legacy ping: %w", err)
 	}
 	if prefix != legacyPingPrefix {
-		return nil, fmt.Errorf("mcproto: legacy ping: unexpected prefix 0x%02x", prefix)
+		return nil, nil, fmt.Errorf("mcproto: legacy ping: unexpected prefix 0x%02x", prefix)
 	}
 
-	marker, err := br.ReadByte()
+	marker, err := src.ReadByte()
 	if err != nil {
-		return nil, fmt.Errorf("mcproto: legacy ping: %w", err)
+		return nil, nil, fmt.Errorf("mcproto: legacy ping: %w", err)
 	}
 	if marker != 0x01 {
-		return nil, errLegacyNoHost
+		return nil, nil, errLegacyNoHost
 	}
 
-	marker, err = br.ReadByte()
+	marker, err = src.ReadByte()
 	if err != nil {
-		return nil, fmt.Errorf("mcproto: legacy ping: %w", err)
+		return nil, nil, fmt.Errorf("mcproto: legacy ping: %w", err)
 	}
 	if marker != 0xfa {
-		return nil, errLegacyNoHost
+		return nil, nil, errLegacyNoHost
 	}
 
-	channel, err := readLegacyString(br, len(legacyChannel))
+	channel, err := readLegacyString(src, len(legacyChannel))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if channel != legacyChannel {
-		return nil, errors.New("mcproto: unexpected legacy ping channel")
+		return nil, nil, errors.New("mcproto: unexpected legacy ping channel")
 	}
 
-	protocol, err := br.ReadByte()
+	protocol, err := src.ReadByte()
 	if err != nil {
-		return nil, fmt.Errorf("mcproto: legacy ping: %w", err)
+		return nil, nil, fmt.Errorf("mcproto: legacy ping: %w", err)
 	}
 
-	host, err := readLegacyString(br, maxLegacyHostUnits)
+	host, err := readLegacyString(src, maxLegacyHostUnits)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	port, err := readBE32(br)
+	port, err := readBE32(src)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if port < 0 || port > 0xffff {
-		return nil, fmt.Errorf("mcproto: legacy ping port %d out of range", port)
+		return nil, nil, fmt.Errorf("mcproto: legacy ping port %d out of range", port)
 	}
 
 	route, err := security.ParseHost(host)
 	if err != nil {
-		return nil, fmt.Errorf("mcproto: handshake host rejected: %w", err)
+		return nil, nil, fmt.Errorf("mcproto: handshake host rejected: %w", err)
 	}
-	return &Handshake{
+	hs := &Handshake{
 		ProtocolVersion: int32(protocol),
 		RawHost:         host,
 		RoutingHost:     route.Name,
@@ -250,12 +325,16 @@ func readLegacy(br *bufio.Reader) (*Handshake, error) {
 		Port:            uint16(port),
 		NextState:       1,
 		Legacy:          true,
-	}, nil
+	}
+	if capture == nil {
+		return hs, nil, nil
+	}
+	return hs, capture.raw, nil
 }
 
 // readLegacyString reads a UTF-16BE string with a uint16 code-unit prefix.
 // maxUnits must not exceed maxLegacyHostUnits.
-func readLegacyString(br *bufio.Reader, maxUnits int) (string, error) {
+func readLegacyString(br byteSource, maxUnits int) (string, error) {
 	units, err := readBE16(br)
 	if err != nil {
 		return "", err
@@ -271,7 +350,7 @@ func readLegacyString(br *bufio.Reader, maxUnits int) (string, error) {
 	return decodeUTF16BE(buf[:n])
 }
 
-func readBE16(br *bufio.Reader) (uint16, error) {
+func readBE16(br byteSource) (uint16, error) {
 	var b [2]byte
 	if _, err := io.ReadFull(br, b[:]); err != nil {
 		return 0, fmt.Errorf("mcproto: legacy ping: %w", err)
@@ -279,7 +358,7 @@ func readBE16(br *bufio.Reader) (uint16, error) {
 	return binary.BigEndian.Uint16(b[:]), nil
 }
 
-func readBE32(br *bufio.Reader) (int32, error) {
+func readBE32(br byteSource) (int32, error) {
 	var b [4]byte
 	if _, err := io.ReadFull(br, b[:]); err != nil {
 		return 0, fmt.Errorf("mcproto: legacy ping: %w", err)
@@ -324,7 +403,11 @@ type payload struct {
 
 // varInt decodes one VarInt from the payload cursor.
 func (p *payload) varInt() (int32, error) {
-	return readVarInt(p)
+	v, err := ReadVarInt(p)
+	if err != nil {
+		return 0, handshakeVarIntError(err)
+	}
+	return v, nil
 }
 
 // ReadByte implements io.ByteReader for the frame cursor.

@@ -506,10 +506,9 @@ func (s *Server) handle(conn net.Conn) {
 		s.track(conn, false)
 	}()
 
-	rec := &recorder{r: conn}
-	br := bufio.NewReaderSize(rec, mcproto.MaxFrame)
+	br := bufio.NewReaderSize(conn, mcproto.MaxFrame)
 	_ = conn.SetReadDeadline(time.Now().Add(s.opts.HandshakeTimeout))
-	hs, err := mcproto.Read(br)
+	hs, raw, err := mcproto.ReadWithRaw(br)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		s.log.Debugf("rejected %s: handshake: %v", conn.RemoteAddr(), err)
@@ -538,7 +537,7 @@ func (s *Server) handle(conn net.Conn) {
 			s.log.Debugf("status ping throttled for %s", host)
 			return
 		}
-		s.handleStatus(conn, br, rec, hs)
+		s.handleStatus(conn, br, hs, raw)
 		return
 	}
 
@@ -547,16 +546,22 @@ func (s *Server) handle(conn net.Conn) {
 		s.fail(host, "discovery", err)
 		return
 	}
-	s.forward(conn, br, rec, cfg, host)
+	s.forward(conn, br, cfg, host, raw)
 }
 
-func (s *Server) handleStatus(conn net.Conn, br *bufio.Reader, rec *recorder, hs *mcproto.Handshake) {
+const (
+	maxStatusRequestPayload = 64
+	maxStatusPingPayload    = 16
+	maxReplayBytes          = mcproto.MaxHandshakeBytes + maxStatusRequestPayload + mcproto.MaxVarIntBytes
+)
+
+func (s *Server) handleStatus(conn net.Conn, br *bufio.Reader, hs *mcproto.Handshake, raw []byte) {
 	if hs.Legacy {
 		// A legacy ping has no separate status-request packet. Forward the
-		// recorded bytes as soon as a config is cached; otherwise discover
+		// consumed ping as soon as a config is cached; otherwise discover
 		// for the next attempt and close.
 		if cfg, ok := s.opts.Discovery.Cached(hs.RoutingHost); ok {
-			s.forward(conn, br, rec, cfg, hs.RoutingHost)
+			s.forward(conn, br, cfg, hs.RoutingHost, raw)
 			return
 		}
 		s.startDiscovery(hs.RoutingHost, hs.FallbackHost)
@@ -566,7 +571,7 @@ func (s *Server) handleStatus(conn net.Conn, br *bufio.Reader, rec *recorder, hs
 		s.startDiscovery(hs.RoutingHost, hs.FallbackHost)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(s.opts.HandshakeTimeout))
-	req, err := readPacket(br, 64)
+	req, reqRaw, err := mcproto.ReadFrameWithRaw(br, maxStatusRequestPayload)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		s.log.Debugf("status request from %s: %v", conn.RemoteAddr(), err)
@@ -578,7 +583,12 @@ func (s *Server) handleStatus(conn net.Conn, br *bufio.Reader, rec *recorder, hs
 	}
 
 	if cfg, ok := s.opts.Discovery.Cached(hs.RoutingHost); ok {
-		s.forward(conn, br, rec, cfg, hs.RoutingHost)
+		replay, err := buildReplay(raw, reqRaw)
+		if err != nil {
+			s.fail(hs.RoutingHost, "replay", err)
+			return
+		}
+		s.forward(conn, br, cfg, hs.RoutingHost, replay)
 		return
 	}
 	if err := s.recentDiscoveryError(hs.RoutingHost); err != nil {
@@ -605,26 +615,29 @@ func (s *Server) syntheticStatus(conn net.Conn, hs *mcproto.Handshake, br *bufio
 		s.log.Errorf("synthetic status JSON: %v", err)
 		return
 	}
-	payload := append([]byte{0x00}, appendVarInt(nil, len(body))...)
+	payload := []byte{0x00}
+	payload = mcproto.AppendVarInt(payload, int32(len(body)))
 	payload = append(payload, body...)
 	_ = conn.SetWriteDeadline(time.Now().Add(s.opts.HandshakeTimeout))
-	if err := writePacket(conn, payload); err != nil {
+	if err := mcproto.WriteFrame(conn, payload); err != nil {
 		return
 	}
 	// The client normally follows with a ping packet (0x01 + 8 bytes).
 	_ = conn.SetReadDeadline(time.Now().Add(s.opts.HandshakeTimeout))
-	ping, err := readPacket(br, 16)
+	ping, err := mcproto.ReadFrame(br, maxStatusPingPayload)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil || len(ping) != 9 || ping[0] != 0x01 {
 		return
 	}
-	if err := writePacket(conn, ping); err != nil {
+	if err := mcproto.WriteFrame(conn, ping); err != nil {
 		return
 	}
 }
 
-func (s *Server) forward(conn net.Conn, br *bufio.Reader, rec *recorder, cfg config.Config, host string) {
+func (s *Server) forward(conn net.Conn, br *bufio.Reader, cfg config.Config, host string, replay []byte) {
 	s.warnConfig(host, cfg)
+	// Replay buffers arrive from mcproto.ReadWithRaw (bounded by
+	// mcproto.MaxHandshakeBytes) or buildReplay (bounded by maxReplayBytes).
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.DiscoveryTimeout)
 	defer cancel()
 	start := time.Now()
@@ -659,23 +672,12 @@ func (s *Server) forward(conn net.Conn, br *bufio.Reader, rec *recorder, cfg con
 		s.mu.Unlock()
 	}()
 
-	if rec.Len() > 0 {
-		// The recorder captured everything bufio read from the socket,
-		// including any bytes still sitting in br. Replay only the bytes the
-		// handshake parser consumed; the pipe forwards the buffered remainder
-		// exactly once.
-		replay := rec.Bytes()
-		if n := br.Buffered(); n > 0 {
-			if n > len(replay) {
-				n = len(replay)
-			}
-			replay = replay[:len(replay)-n]
-		}
-		if len(replay) > 0 {
-			if _, err := tunnel.Write(replay); err != nil {
-				s.fail(host, "tunnel", fmt.Errorf("replay handshake: %w", err))
-				return
-			}
+	if len(replay) > 0 {
+		// Replay only the exact bytes the handshake parser consumed; any
+		// read-ahead remains in br and is piped to the tunnel exactly once.
+		if err := mcproto.WriteAll(tunnel, replay); err != nil {
+			s.fail(host, "tunnel", fmt.Errorf("replay handshake: %w", err))
+			return
 		}
 	}
 	up, down := pipe(conn, tunnel, br)

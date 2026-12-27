@@ -10,36 +10,19 @@ import (
 	"unicode/utf16"
 )
 
-// appendVarInt appends the Minecraft VarInt encoding of v, including the
-// five-byte encoding of negative values.
-func appendVarInt(b []byte, v int32) []byte {
-	u := uint32(v)
-	for {
-		c := byte(u & 0x7f)
-		u >>= 7
-		if u != 0 {
-			c |= 0x80
-		}
-		b = append(b, c)
-		if u == 0 {
-			return b
-		}
-	}
-}
-
 // frame prefixes a packet payload with its VarInt frame length.
 func frame(payload []byte) []byte {
-	return append(appendVarInt(nil, int32(len(payload))), payload...)
+	return append(AppendVarInt(nil, int32(len(payload))), payload...)
 }
 
 // modernPayload builds the handshake packet payload without the frame length.
 func modernPayload(packetID, protocol, hostLen int32, host []byte, port uint16, nextState int32) []byte {
-	b := appendVarInt(nil, packetID)
-	b = appendVarInt(b, protocol)
-	b = appendVarInt(b, hostLen)
+	b := AppendVarInt(nil, packetID)
+	b = AppendVarInt(b, protocol)
+	b = AppendVarInt(b, hostLen)
 	b = append(b, host...)
 	b = append(b, byte(port>>8), byte(port))
-	return appendVarInt(b, nextState)
+	return AppendVarInt(b, nextState)
 }
 
 // modernFrame builds a complete modern handshake frame.
@@ -88,6 +71,10 @@ func readData(data []byte) (*Handshake, error) {
 	return Read(bufio.NewReader(bytes.NewReader(data)))
 }
 
+func readDataWithRaw(data []byte) (*Handshake, []byte, error) {
+	return ReadWithRaw(bufio.NewReader(bytes.NewReader(data)))
+}
+
 // longHost builds a 26.4 host of exactly n bytes whose primary name routes.
 func longHost(n int) string {
 	const prefix = "mc.example.com?_pad="
@@ -98,7 +85,8 @@ func TestReadProtocolVersions(t *testing.T) {
 	versions := []int32{5, 47, 340, 754, 758, 760, 763, 770, 778}
 	for _, version := range versions {
 		t.Run("proto_"+strconv.Itoa(int(version)), func(t *testing.T) {
-			got, err := readData(modernFrame(version, "mc.example.com", 25565, 2))
+			frame := modernFrame(version, "mc.example.com", 25565, 2)
+			got, err := readData(frame)
 			if err != nil {
 				t.Fatalf("Read: %v", err)
 			}
@@ -111,6 +99,13 @@ func TestReadProtocolVersions(t *testing.T) {
 			}
 			if *got != want {
 				t.Fatalf("got %+v, want %+v", *got, want)
+			}
+			gotRaw, raw, err := readDataWithRaw(frame)
+			if err != nil {
+				t.Fatalf("ReadWithRaw: %v", err)
+			}
+			if *gotRaw != *got || !bytes.Equal(raw, frame) {
+				t.Fatalf("ReadWithRaw = %+v raw=%x, want %+v raw=%x", *gotRaw, raw, *got, frame)
 			}
 		})
 	}
@@ -268,6 +263,13 @@ func TestReadModern(t *testing.T) {
 			if *got != tt.want {
 				t.Fatalf("got %+v, want %+v", *got, tt.want)
 			}
+			gotRaw, raw, err := readDataWithRaw(tt.frame)
+			if err != nil {
+				t.Fatalf("ReadWithRaw: %v", err)
+			}
+			if *gotRaw != *got || !bytes.Equal(raw, tt.frame) {
+				t.Fatalf("ReadWithRaw = %+v raw=%x, want %+v raw=%x", *gotRaw, raw, *got, tt.frame)
+			}
 		})
 	}
 }
@@ -288,6 +290,13 @@ func TestFrameLengthFE01IsNotLegacy(t *testing.T) {
 	if got.RawHost != host || got.NextState != 2 {
 		t.Fatalf("got %+v", got)
 	}
+	gotRaw, raw, err := readDataWithRaw(data)
+	if err != nil {
+		t.Fatalf("ReadWithRaw: %v", err)
+	}
+	if *gotRaw != *got || !bytes.Equal(raw, data) {
+		t.Fatalf("ReadWithRaw = %+v raw=%x, want %+v raw=%x", *gotRaw, raw, *got, data)
+	}
 }
 
 func TestReadModernErrors(t *testing.T) {
@@ -305,9 +314,9 @@ func TestReadModernErrors(t *testing.T) {
 		{"empty input", nil},
 		{"zero frame length", []byte{0x00}},
 		{"truncated frame length varint", []byte{0x80}},
-		{"negative frame length", appendVarInt(nil, -1)},
+		{"negative frame length", AppendVarInt(nil, -1)},
 		{"frame length varint too long", []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0x01}},
-		{"frame length above cap", appendVarInt(nil, MaxFrame+1)},
+		{"frame length above cap", AppendVarInt(nil, MaxFrame+1)},
 		{"frame at cap with padding", frame(padded)},
 		{"truncated frame", valid[:len(valid)-1]},
 		{"truncated after packet id", frame([]byte{0x00})},
@@ -375,6 +384,13 @@ func TestReadLegacy(t *testing.T) {
 			}
 			if *got != tt.want {
 				t.Fatalf("got %+v, want %+v", *got, tt.want)
+			}
+			gotRaw, raw, err := readDataWithRaw(tt.frame)
+			if err != nil {
+				t.Fatalf("ReadWithRaw: %v", err)
+			}
+			if *gotRaw != *got || !bytes.Equal(raw, tt.frame) {
+				t.Fatalf("ReadWithRaw = %+v raw=%x, want %+v raw=%x", *gotRaw, raw, *got, tt.frame)
 			}
 		})
 	}
