@@ -21,6 +21,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
@@ -33,16 +34,20 @@ class JdkHttpFetcherTest {
     Path tempDir;
 
     private HttpServer server;
+    private ExecutorService serverExecutor;
+    private CountDownLatch slowHandlerRelease;
     private URI base;
 
     @BeforeEach
     void startServer() throws Exception {
         server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
-        server.setExecutor(Executors.newCachedThreadPool(runnable -> {
+        serverExecutor = Executors.newCachedThreadPool(runnable -> {
             Thread thread = new Thread(runnable, "test-http");
             thread.setDaemon(true);
             return thread;
-        }));
+        });
+        server.setExecutor(serverExecutor);
+        slowHandlerRelease = new CountDownLatch(1);
         server.createContext("/ok", exchange -> respond(exchange, 200, "hello world".getBytes(StandardCharsets.UTF_8), -1));
         server.createContext("/chunked", exchange -> respond(exchange, 200, "chunked body".getBytes(StandardCharsets.UTF_8), 0));
         server.createContext("/redirect", exchange -> {
@@ -66,14 +71,14 @@ class JdkHttpFetcherTest {
         });
         server.createContext("/slow", exchange -> {
             try {
-                Thread.sleep(600);
+                slowHandlerRelease.await(5, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
             try {
                 respond(exchange, 200, "late".getBytes(StandardCharsets.UTF_8), -1);
             } catch (IOException ignored) {
-                // Client already timed out.
+                // Client already timed out or the server is stopping.
             }
         });
         server.start();
@@ -81,9 +86,16 @@ class JdkHttpFetcherTest {
     }
 
     @AfterEach
-    void stopServer() {
+    void stopServer() throws InterruptedException {
+        if (slowHandlerRelease != null) {
+            slowHandlerRelease.countDown();
+        }
         if (server != null) {
             server.stop(0);
+        }
+        if (serverExecutor != null) {
+            serverExecutor.shutdownNow();
+            assertTrue(serverExecutor.awaitTermination(5, TimeUnit.SECONDS), "server executor did not shut down");
         }
     }
 
@@ -283,7 +295,6 @@ class JdkHttpFetcherTest {
         }
         assertTrue(error.getMessage().contains("timed out"), error.getMessage());
         assertTrue(handlerDone.await(2, TimeUnit.SECONDS), "server handler should finish");
-        Thread.sleep(100);
         assertEquals(sizeAfterReturn, Files.size(destination), "no writes may happen after fetch returns");
         Files.delete(destination);
         assertFalse(Files.exists(destination));

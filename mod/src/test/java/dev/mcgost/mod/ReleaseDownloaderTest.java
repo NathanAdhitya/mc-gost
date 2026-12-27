@@ -15,9 +15,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class ReleaseDownloaderTest {
-    private static final String DIGEST = "a".repeat(64);
-    private static final URI START =
-            URI.create("https://github.com/NathanAdhitya/mc-gost/releases/download/v1.2.3/mc-gost-headless-linux-amd64");
+    private static final String DIGEST = TestReleaseFixtures.sha256Hex("mc-gost test binary");
+    private static final URI START = TestReleaseFixtures.startUrl();
 
     @TempDir
     Path tempDir;
@@ -25,8 +24,7 @@ class ReleaseDownloaderTest {
     @Test
     void urlPolicyAllowsOnlyHttpsGitHubHosts() throws Exception {
         DownloadUrlPolicy policy = DownloadUrlPolicy.githubOnly();
-        policy.validate(URI.create(
-                "https://github.com/NathanAdhitya/mc-gost/releases/download/v1.2.3/mc-gost-headless-linux-amd64"));
+        policy.validate(START);
         policy.validate(URI.create(
                 "https://objects.githubusercontent.com/github-production-release-asset-123?X-Amz-Algorithm=AWS4"));
 
@@ -188,17 +186,17 @@ class ReleaseDownloaderTest {
 
         ReleaseDownloader slow = new ReleaseDownloader(
                 (url, destination, maxBytes, timeout, progress) -> {
-                    try {
-                        Thread.sleep(80);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
+                    long started = System.nanoTime();
+                    long waitNanos = timeout.toNanos();
+                    while (System.nanoTime() - started < waitNanos) {
+                        Thread.onSpinWait();
                     }
                     return new FetchResponse(302, "/next", 0, null);
                 },
                 DownloadUrlPolicy.githubOnly());
         IOException timeoutError = assertThrows(
                 IOException.class,
-                () -> slow.download(START, tempDir.resolve("out"), 1024, Duration.ofMillis(20)));
+                () -> slow.download(START, tempDir.resolve("out"), 1024, Duration.ofMillis(10)));
         assertTrue(timeoutError.getMessage().contains("timed out"));
     }
 }

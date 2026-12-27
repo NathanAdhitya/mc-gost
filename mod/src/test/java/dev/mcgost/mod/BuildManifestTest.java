@@ -8,71 +8,66 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.Test;
 
 class BuildManifestTest {
-    private static final String VALID = String.join(
-            "\n",
-            "releaseTag=v1.2.3",
-            "baseUrl=https://github.com/NathanAdhitya/mc-gost/releases/download/v1.2.3",
-            "sha256.linux.amd64=0000000000000000000000000000000000000000000000000000000000000001",
-            "sha256.linux.arm64=0000000000000000000000000000000000000000000000000000000000000002",
-            "sha256.windows.amd64=0000000000000000000000000000000000000000000000000000000000000003",
-            "sha256.windows.arm64=0000000000000000000000000000000000000000000000000000000000000004",
-            "sha256.darwin.amd64=0000000000000000000000000000000000000000000000000000000000000005",
-            "sha256.darwin.arm64=0000000000000000000000000000000000000000000000000000000000000006",
-            "");
+    private static final String VALID = TestReleaseFixtures.manifestText();
 
     @Test
     void parsesPinnedManifestWithSixHeadlessChecksums() throws Exception {
         BuildManifest manifest = BuildManifest.parse(VALID);
 
-        assertEquals("v1.2.3", manifest.releaseTag());
-        assertEquals("https://github.com/NathanAdhitya/mc-gost/releases/download/v1.2.3", manifest.baseUrl());
+        assertEquals(TestReleaseFixtures.RELEASE_TAG, manifest.releaseTag());
+        assertEquals(TestReleaseFixtures.BASE_URL, manifest.baseUrl());
         assertEquals(6, manifest.checksums().size());
         assertEquals(6, manifest.checksums().keySet().stream().filter(k -> k.endsWith(".amd64") || k.endsWith(".arm64")).count());
         assertFalse(manifest.checksums().keySet().stream().anyMatch(k -> k.contains("desktop")));
-        assertEquals("0000000000000000000000000000000000000000000000000000000000000003",
+        assertEquals(
+                TestReleaseFixtures.defaultChecksum(TestReleaseFixtures.WINDOWS_AMD64.key()),
                 manifest.checksum(TargetPlatform.detect("Windows", "amd64")));
         assertEquals(
-                "https://github.com/NathanAdhitya/mc-gost/releases/download/v1.2.3/mc-gost-headless-windows-amd64.exe",
+                TestReleaseFixtures.assetUrl(TestReleaseFixtures.WINDOWS_AMD64).toString(),
                 manifest.downloadUrl(TargetPlatform.detect("Windows", "amd64")).toString());
         assertEquals(
-                "https://github.com/NathanAdhitya/mc-gost/releases/download/v1.2.3/mc-gost-headless-darwin-arm64",
+                TestReleaseFixtures.assetUrl(TestReleaseFixtures.DARWIN_ARM64).toString(),
                 manifest.downloadUrl(TargetPlatform.detect("Mac OS X", "aarch64")).toString());
     }
 
     @Test
     void loadsEmbeddedTestFixtureFromClasspath() throws Exception {
         BuildManifest manifest = BuildManifest.loadDefault();
-        assertEquals("v1.2.3", manifest.releaseTag());
+        assertEquals(TestReleaseFixtures.RELEASE_TAG, manifest.releaseTag());
+        assertEquals(TestReleaseFixtures.defaultChecksums(), manifest.checksums());
         assertEquals(6, manifest.checksums().size());
         assertTrue(manifest.hasPlatform(TargetPlatform.detect("Linux", "x86_64")));
     }
 
     @Test
     void rejectsMissingOrUnknownKeysIncludingDesktopKeys() {
-        String missing = VALID.replace("sha256.darwin.arm64=0000000000000000000000000000000000000000000000000000000000000006\n", "");
+        String missing = VALID.replace(
+                "sha256.darwin.arm64="
+                        + TestReleaseFixtures.defaultChecksum(TestReleaseFixtures.DARWIN_ARM64.key())
+                        + "\n",
+                "");
         assertThrows(ManifestException.class, () -> BuildManifest.parse(missing));
 
-        String unknown = VALID + "sha256.desktop.linux.amd64=0000000000000000000000000000000000000000000000000000000000000007\n";
+        String unknown = VALID + "sha256.desktop.linux.amd64="
+                + TestReleaseFixtures.defaultChecksum(TestReleaseFixtures.LINUX_AMD64.key()) + "\n";
         assertThrows(ManifestException.class, () -> BuildManifest.parse(unknown));
 
         String extra = VALID + "other=value\n";
         assertThrows(ManifestException.class, () -> BuildManifest.parse(extra));
 
-        String duplicate = VALID + "releaseTag=v1.2.3\n";
+        String duplicate = VALID + "releaseTag=" + TestReleaseFixtures.RELEASE_TAG + "\n";
         assertThrows(ManifestException.class, () -> BuildManifest.parse(duplicate));
     }
 
     @Test
     void rejectsInvalidChecksums() {
+        String linuxKey = "sha256.linux.amd64=" + TestReleaseFixtures.defaultChecksum(TestReleaseFixtures.LINUX_AMD64.key());
         assertThrows(ManifestException.class,
-                () -> BuildManifest.parse(VALID.replace("sha256.linux.amd64=0000000000000000000000000000000000000000000000000000000000000001",
-                        "sha256.linux.amd64=1234")));
+                () -> BuildManifest.parse(VALID.replace(linuxKey, "sha256.linux.amd64=1234")));
         assertThrows(ManifestException.class,
-                () -> BuildManifest.parse(VALID.replace("sha256.linux.amd64=0000000000000000000000000000000000000000000000000000000000000001",
-                        "sha256.linux.amd64=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")));
+                () -> BuildManifest.parse(VALID.replace(linuxKey, "sha256.linux.amd64=" + "A".repeat(64))));
         assertThrows(ManifestException.class,
-                () -> BuildManifest.parse(VALID.replace("sha256.linux.amd64=0000000000000000000000000000000000000000000000000000000000000001",
-                        "sha256.linux.amd64=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")));
+                () -> BuildManifest.parse(VALID.replace(linuxKey, "sha256.linux.amd64=" + "z".repeat(64))));
     }
 
     @Test
@@ -89,8 +84,7 @@ class BuildManifestTest {
             "https://github.com/NathanAdhitya/mc-gost/releases/download/v1.2.3/",
         };
         for (String url : badUrls) {
-            String text = VALID.replace(
-                    "https://github.com/NathanAdhitya/mc-gost/releases/download/v1.2.3", url);
+            String text = VALID.replace(TestReleaseFixtures.BASE_URL, url);
             assertThrows(ManifestException.class, () -> BuildManifest.parse(text), url);
         }
     }
@@ -98,7 +92,8 @@ class BuildManifestTest {
     @Test
     void rejectsInvalidReleaseTags() {
         assertThrows(ManifestException.class,
-                () -> BuildManifest.parse(VALID.replace("releaseTag=v1.2.3", "releaseTag=../v1.2.3")));
+                () -> BuildManifest.parse(VALID.replace(
+                        "releaseTag=" + TestReleaseFixtures.RELEASE_TAG, "releaseTag=../v1.2.3")));
         assertThrows(ManifestException.class,
                 () -> BuildManifest.parse(VALID.replaceAll("(?m)^releaseTag=.*$", "releaseTag=")));
     }
