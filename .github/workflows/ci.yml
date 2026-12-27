@@ -105,11 +105,13 @@ jobs:
       - name: Fuzz smoke
         run: |
           set -euo pipefail
-          go test ./internal/mcproto -run '^$' -fuzz FuzzRead -fuzztime 30s
-          go test ./internal/discovery -run '^$' -fuzz FuzzParseTXT -fuzztime 30s
-          go test ./internal/discovery -run '^$' -fuzz FuzzValidateConfigURL -fuzztime 30s
-          go test ./internal/config -run '^$' -fuzz FuzzParse -fuzztime 30s
-          go test ./internal/config -run '^$' -fuzz FuzzParseOverrides -fuzztime 30s
+          # Anchor -fuzz patterns: an unanchored prefix like FuzzParse also
+          # matches FuzzParse* targets, and go test rejects ambiguous matches.
+          go test ./internal/mcproto -run '^$' -fuzz '^FuzzRead$' -fuzztime 30s
+          go test ./internal/discovery -run '^$' -fuzz '^FuzzParseTXT$' -fuzztime 30s
+          go test ./internal/discovery -run '^$' -fuzz '^FuzzValidateConfigURL$' -fuzztime 30s
+          go test ./internal/config -run '^$' -fuzz '^FuzzParse$' -fuzztime 30s
+          go test ./internal/config -run '^$' -fuzz '^FuzzParseOverrides$' -fuzztime 30s
 
       - name: Resolve build version
         id: version

@@ -1334,7 +1334,7 @@ No real Minecraft client required.
 ### 13.4 Reliability
 
 - `go test -race` on core.
-- Fuzz smoke in CI (30 s per target).
+- Fuzz smoke in CI (30 s per target, anchored `-fuzz` patterns).
 - Goroutine/heap leak checks under many aborted connections.
 - Optional 24-hour soak with packet loss and source-port churn.
 - NAT rebinding/session recreation test.
