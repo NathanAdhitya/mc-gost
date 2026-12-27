@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // IsPublicIP reports whether ip is a globally routable address. Loopback,
@@ -18,45 +19,10 @@ func IsPublicIP(ip netip.Addr) bool {
 		return false
 	}
 	ip = ip.Unmap()
-	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() {
+	if !ip.Is4() && (!ip.Is6() || !globalUnicastPrefix.Contains(ip)) {
 		return false
 	}
-
-	if ip.Is4() {
-		b := ip.As4()
-		switch {
-		case b[0] == 0: // 0.0.0.0/8
-			return false
-		case b[0] == 100 && b[1] >= 64 && b[1] <= 127: // 100.64.0.0/10
-			return false
-		case b[0] == 169 && b[1] == 254: // link-local (covered above, kept explicit)
-			return false
-		case b[0] == 192 && b[1] == 0 && b[2] == 0: // 192.0.0.0/24
-			return false
-		case b[0] == 192 && b[1] == 0 && b[2] == 2: // TEST-NET-1
-			return false
-		case b[0] == 192 && b[1] == 88 && b[2] == 99: // 6to4 relay anycast
-			return false
-		case b[0] == 198 && (b[1] == 18 || b[1] == 19): // benchmarking
-			return false
-		case b[0] == 198 && b[1] == 51 && b[2] == 100: // TEST-NET-2
-			return false
-		case b[0] == 203 && b[1] == 0 && b[2] == 113: // TEST-NET-3
-			return false
-		case b[0] >= 240: // 240.0.0.0/4 and broadcast
-			return false
-		}
-		return true
-	}
-
-	// IPv6: accept only global unicast 2000::/3, and exclude well-known
-	// transition, documentation, and reserved prefixes.
-	if !ip.Is6() || ip.As16()[0]&0xe0 != 0x20 {
-		return false
-	}
-	for _, prefix := range ipv6Blocked {
+	for _, prefix := range specialUsePrefixes {
 		if prefix.Contains(ip) {
 			return false
 		}
@@ -64,15 +30,41 @@ func IsPublicIP(ip netip.Addr) bool {
 	return true
 }
 
-var ipv6Blocked = mustPrefixes(
+var globalUnicastPrefix = netip.MustParsePrefix("2000::/3")
+
+// specialUsePrefixes lists non-global IPv4 and IPv6 ranges from the IANA
+// special-purpose address registries. IsPublicIP rejects IPv4 addresses in
+// this table and accepts only IPv6 global unicast (2000::/3) addresses outside
+// it.
+var specialUsePrefixes = mustPrefixes(
+	// IPv4 special-purpose ranges.
+	"0.0.0.0/8",       // "this network"
+	"10.0.0.0/8",      // private-use
+	"100.64.0.0/10",   // carrier-grade NAT
+	"127.0.0.0/8",     // loopback
+	"169.254.0.0/16",  // link-local
+	"172.16.0.0/12",   // private-use
+	"192.0.0.0/24",    // IETF protocol assignments
+	"192.0.2.0/24",    // TEST-NET-1
+	"192.88.99.0/24",  // 6to4 relay anycast
+	"192.168.0.0/16",  // private-use
+	"198.18.0.0/15",   // benchmarking
+	"198.51.100.0/24", // TEST-NET-2
+	"203.0.113.0/24",  // TEST-NET-3
+	"224.0.0.0/4",     // multicast
+	"240.0.0.0/4",     // reserved and broadcast
+
+	// IPv6 special-purpose ranges.
 	"2001::/32",       // Teredo
-	"2001:db8::/32",   // documentation
-	"2001:10::/28",    // ORCHID
-	"2001:20::/28",    // ORCHIDv2
+	"2001:1::/48",     // IANA special-purpose
 	"2001:2::/48",     // benchmarking
 	"2001:3::/32",     // AMT
 	"2001:4:112::/48", // AS112
+	"2001:10::/28",    // ORCHID
+	"2001:20::/28",    // ORCHIDv2
 	"2001:30::/28",    // Drone remote ID
+	"2001:db8::/32",   // documentation
+	"2002::/16",       // 6to4
 	"3fff::/20",       // documentation (RFC 9637)
 	"100::/64",        // discard-only
 	"64:ff9b::/96",    // NAT64
@@ -106,6 +98,8 @@ type Dialer struct {
 	// Policy may enable developer mode. nil enforces the strict public-IP
 	// policy.
 	Policy *Policy
+	// dial overrides socket creation in tests. nil uses net.Dialer/net.DialUDP.
+	dial func(ctx context.Context, network string, ip netip.Addr, port int) (net.Conn, error)
 }
 
 func (d *Dialer) timeout() time.Duration {
@@ -126,9 +120,10 @@ func (d *Dialer) lookup(ctx context.Context, host string) ([]netip.Addr, error) 
 	return resolver.LookupNetIP(ctx, "ip", host)
 }
 
-// DialContext resolves addr and dials the first reachable public address.
-// network is "tcp" or "udp"; UDP returns a connected *net.UDPConn, which is
-// also a net.PacketConn for KCP.
+// DialContext resolves addr and dials the first reachable allowed address.
+// network is tcp, tcp4, tcp6, udp, udp4, or udp6; UDP returns a connected
+// *net.UDPConn, which is also a net.PacketConn for KCP. tcp4/udp4 and
+// tcp6/udp6 only consider addresses of the requested family.
 func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -141,6 +136,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 
 	ctx, cancel := context.WithTimeout(ctx, d.timeout())
 	defer cancel()
+	dialNetwork, family := dialNetworkAndFamily(network)
 
 	var addrs []netip.Addr
 	if literal, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
@@ -155,11 +151,33 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		return nil, fmt.Errorf("%s %q resolved to no addresses", d.label(), host)
 	}
 
+	seen := make(map[netip.Addr]struct{}, len(addrs))
+	filtered := make([]netip.Addr, 0, len(addrs))
+	for _, ip := range addrs {
+		ip = ip.Unmap()
+		if family == 4 && !ip.Is4() {
+			continue
+		}
+		if family == 6 && !ip.Is6() {
+			continue
+		}
+		if _, ok := seen[ip]; ok {
+			continue
+		}
+		seen[ip] = struct{}{}
+		filtered = append(filtered, ip)
+	}
+	if len(filtered) == 0 {
+		if family != 0 {
+			return nil, fmt.Errorf("%s %q resolved to no IPv%d addresses", d.label(), host, family)
+		}
+		return nil, fmt.Errorf("%s %q resolved to no addresses", d.label(), host)
+	}
+
 	dev := d.Policy.DeveloperMode()
 	var allowed []netip.Addr
 	var rejected []netip.Addr
-	for _, ip := range addrs {
-		ip = ip.Unmap()
+	for _, ip := range filtered {
 		if IsPublicIP(ip) {
 			allowed = append(allowed, ip)
 			continue
@@ -174,7 +192,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 	if len(allowed) == 0 {
 		loopbackOnly := true
 		for _, ip := range rejected {
-			if !ip.Unmap().IsLoopback() {
+			if !ip.IsLoopback() {
 				loopbackOnly = false
 				break
 			}
@@ -187,25 +205,83 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 			d.label(), host, joinAddrs(rejected))
 	}
 
-	var lastErr error
-	for _, ip := range allowed {
-		switch network {
-		case "udp", "udp4", "udp6":
-			conn, err := net.DialUDP(network, nil, &net.UDPAddr{IP: ip.AsSlice(), Port: portNum, Zone: ip.Zone()})
-			if err == nil {
-				return &connectedPacketConn{conn: conn}, nil
+	if dialNetwork == "udp" || dialNetwork == "udp4" || dialNetwork == "udp6" {
+		var lastErr error
+		for _, ip := range allowed {
+			if err := ctx.Err(); err != nil {
+				lastErr = err
+				break
 			}
-			lastErr = err
-		default:
-			dialer := net.Dialer{Timeout: d.timeout()}
-			conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+			conn, err := d.dialAddress(ctx, dialNetwork, ip, portNum)
 			if err == nil {
 				return conn, nil
 			}
 			lastErr = err
 		}
+		return nil, fmt.Errorf("dial %s %q: %w", d.label(), host, lastErr)
+	}
+
+	var lastErr error
+	for i, ip := range allowed {
+		candidateCtx := ctx
+		cancelCandidate := func() {}
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining > 0 {
+				slice := remaining / time.Duration(len(allowed)-i)
+				if slice <= 0 {
+					slice = time.Nanosecond
+				}
+				candidateCtx, cancelCandidate = context.WithTimeout(ctx, slice)
+			}
+		}
+		conn, err := d.dialAddress(candidateCtx, dialNetwork, ip, portNum)
+		cancelCandidate()
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
 	}
 	return nil, fmt.Errorf("dial %s %q: %w", d.label(), host, lastErr)
+}
+
+func dialNetworkAndFamily(network string) (string, int) {
+	switch network {
+	case "tcp4":
+		return "tcp4", 4
+	case "tcp6":
+		return "tcp6", 6
+	case "udp":
+		return "udp", 0
+	case "udp4":
+		return "udp4", 4
+	case "udp6":
+		return "udp6", 6
+	default:
+		return "tcp", 0
+	}
+}
+
+func (d *Dialer) dialAddress(ctx context.Context, network string, ip netip.Addr, port int) (net.Conn, error) {
+	if d.dial != nil {
+		return d.dial(ctx, network, ip, port)
+	}
+	dialer := net.Dialer{}
+	switch network {
+	case "udp", "udp4", "udp6":
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+		if err != nil {
+			return nil, err
+		}
+		udpConn, ok := conn.(*net.UDPConn)
+		if !ok {
+			conn.Close()
+			return nil, fmt.Errorf("unexpected UDP connection type %T", conn)
+		}
+		return &connectedPacketConn{conn: udpConn}, nil
+	default:
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+	}
 }
 
 // connectedPacketConn adapts a connected UDP socket to the net.PacketConn
@@ -291,57 +367,128 @@ type DNSResult struct {
 const DNSFilterBanner = "Your DNS resolver or router may block hostnames that resolve to 127.0.0.1. " +
 	"Minecraft may not resolve the bridge subdomain. A hosts-file entry can work around this."
 
+const (
+	dnsFilterTimeout        = 2 * time.Second
+	maxDNSFilterDetail      = 512
+	maxDNSFilterFailurePart = 96
+)
+
+var dnsFilterProbeNames = [...]string{
+	"localtest.me",
+	"lvh.me",
+	"127.0.0.1.nip.io",
+	"127-0-0-1.sslip.io",
+	"localhost.direct",
+}
+
+type dnsProbeResult struct {
+	index int
+	addrs []netip.Addr
+	err   error
+}
+
 // CheckDNSFilter resolves well-known public names that should point at
-// 127.0.0.1. A blocked or rewritten answer means the system resolver or router
-// may also rewrite the bridge subdomain. This is a diagnostic only.
+// 127.0.0.1. All probes must resolve to 127.0.0.1 only. A lookup error, empty
+// answer, or non-loopback answer means the system resolver or router may also
+// rewrite the bridge subdomain. This is a diagnostic only.
 func CheckDNSFilter(ctx context.Context, lookup LookupFunc) DNSResult {
 	if lookup == nil {
 		lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		}
 	}
-	names := []string{
-		"localtest.me",
-		"lvh.me",
-		"127.0.0.1.nip.io",
-		"127-0-0-1.sslip.io",
-		"localhost.direct",
+	names := dnsFilterProbeNames
+	lookupCtx, cancel := context.WithTimeout(ctx, dnsFilterTimeout)
+	defer cancel()
+
+	results := make([]dnsProbeResult, len(names))
+	seen := make([]bool, len(names))
+	completed := make(chan dnsProbeResult, len(names))
+	for i, name := range names {
+		go func(i int, name string) {
+			addrs, err := lookup(lookupCtx, name)
+			completed <- dnsProbeResult{index: i, addrs: addrs, err: err}
+		}(i, name)
 	}
-	var last string
-	okName := ""
-	sawLoopback, sawNonLoopback := false, false
-	for _, name := range names {
-		lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		addrs, err := lookup(lookupCtx, name)
-		cancel()
-		if err != nil {
-			last = fmt.Sprintf("%s: %v", name, err)
-			continue
-		}
-		foundLoopback := false
-		for _, ip := range addrs {
-			if ip.Unmap().Is4() && ip.Unmap() == netip.MustParseAddr("127.0.0.1") {
-				foundLoopback = true
-				break
+
+	seenCount := 0
+collect:
+	for seenCount < len(names) {
+		select {
+		case r := <-completed:
+			if !seen[r.index] {
+				results[r.index] = r
+				seen[r.index] = true
+				seenCount++
+			}
+		case <-lookupCtx.Done():
+			for {
+				select {
+				case r := <-completed:
+					if !seen[r.index] {
+						results[r.index] = r
+						seen[r.index] = true
+						seenCount++
+					}
+				default:
+					for i := range names {
+						if !seen[i] {
+							results[i] = dnsProbeResult{index: i, err: lookupCtx.Err()}
+							seen[i] = true
+						}
+					}
+					break collect
+				}
 			}
 		}
-		if foundLoopback {
-			sawLoopback = true
-			if okName == "" {
-				okName = name
+	}
+
+	loopback := netip.MustParseAddr("127.0.0.1")
+	var failures []string
+	for i, name := range names {
+		r := results[i]
+		var failure string
+		switch {
+		case r.err != nil:
+			failure = fmt.Sprintf("%s: lookup failed: %v", name, r.err)
+		case len(r.addrs) == 0:
+			failure = fmt.Sprintf("%s: resolved to no addresses", name)
+		default:
+			onlyLoopback := true
+			for _, ip := range r.addrs {
+				if ip.Unmap() != loopback {
+					onlyLoopback = false
+					break
+				}
 			}
-			continue
+			if onlyLoopback {
+				continue
+			}
+			failure = fmt.Sprintf("%s: resolved to %s", name, joinAddrs(r.addrs))
 		}
-		if len(addrs) > 0 {
-			sawNonLoopback = true
-			last = fmt.Sprintf("%s resolved to %s", name, joinAddrs(addrs))
-		}
+		failures = append(failures, truncateUTF8(failure, maxDNSFilterFailurePart))
 	}
-	if sawLoopback && !sawNonLoopback {
-		return DNSResult{OK: true, Name: okName}
+	if len(failures) == 0 {
+		return DNSResult{OK: true, Name: names[0]}
 	}
-	if last == "" {
-		last = "no loopback test name resolved"
+	return DNSResult{OK: false, Detail: truncateUTF8(strings.Join(failures, "; "), maxDNSFilterDetail)}
+}
+
+const truncationEllipsis = "..."
+
+func truncateUTF8(s string, max int) string {
+	if max <= 0 {
+		return ""
 	}
-	return DNSResult{OK: false, Detail: last}
+	if len(s) <= max {
+		return s
+	}
+	if max <= len(truncationEllipsis) {
+		return truncationEllipsis[:max]
+	}
+	cut := max - len(truncationEllipsis)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + truncationEllipsis
 }

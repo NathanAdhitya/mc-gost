@@ -87,6 +87,97 @@ func TestDeveloperPolicyAllowsPrivateDial(t *testing.T) {
 	}
 }
 
+func TestLoopbackDiagnosticNamesAtDialTime(t *testing.T) {
+	names := []string{
+		"localtest.me",
+		"lvh.me",
+		"127.0.0.1.nip.io",
+		"127-0-0-1.sslip.io",
+		"localhost.direct",
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	defer func() {
+		ln.Close()
+		<-acceptDone
+	}()
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	loopback := []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+	lookup := func(context.Context, string) ([]netip.Addr, error) {
+		return loopback, nil
+	}
+	labels := []string{"config host", "tunnel endpoint"}
+
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			addr := net.JoinHostPort(name, port)
+			var warnings []string
+			p := NewPolicy(func(format string, args ...any) {
+				warnings = append(warnings, fmt.Sprintf(format, args...))
+			})
+
+			for _, label := range labels {
+				warnings = nil
+				strict := &Dialer{Lookup: lookup, Label: label, Policy: p}
+				_, err := strict.DialContext(context.Background(), "tcp", addr)
+				if err == nil {
+					t.Errorf("strict %s dial of %s succeeded", label, name)
+					continue
+				}
+				if len(warnings) != 0 {
+					t.Errorf("strict %s dial of %s emitted warnings: %v", label, name, warnings)
+				}
+				if !strings.Contains(err.Error(), name) {
+					t.Errorf("strict %s error %q does not name %s", label, err, name)
+				}
+				var wants []string
+				switch label {
+				case "config host":
+					wants = []string{"private or reserved", "wildcard A"}
+				case "tunnel endpoint":
+					wants = []string{"loopback", "points at this app"}
+				}
+				for _, want := range wants {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("strict %s error %q does not contain %q", label, err, want)
+					}
+				}
+			}
+
+			p.SetDeveloperMode(true)
+			for _, label := range labels {
+				warnings = nil
+				dev := &Dialer{Lookup: lookup, Label: label, Policy: p}
+				conn, err := dev.DialContext(context.Background(), "tcp", addr)
+				if err != nil {
+					t.Errorf("developer %s dial of %s rejected: %v", label, name, err)
+					continue
+				}
+				conn.Close()
+				joined := strings.Join(warnings, "\n")
+				for _, want := range []string{"developer mode:", name, "127.0.0.1"} {
+					if !strings.Contains(joined, want) {
+						t.Errorf("developer %s warning %q lacks %q", label, joined, want)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestDeveloperPolicyWarnsForEndpointIPLiterals(t *testing.T) {
 	var warnings []string
 	p := NewPolicy(func(format string, args ...any) {

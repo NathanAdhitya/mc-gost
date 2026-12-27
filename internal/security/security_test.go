@@ -5,7 +5,10 @@ import (
 	"errors"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 func TestParseHost(t *testing.T) {
@@ -135,6 +138,7 @@ func TestValidateConfigURL(t *testing.T) {
 func TestIsPublicIP(t *testing.T) {
 	public := []string{
 		"1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111",
+		"::ffff:1.1.1.1", "2001:1:1::1", "2003::1",
 	}
 	for _, s := range public {
 		if !IsPublicIP(netip.MustParseAddr(s)) {
@@ -146,11 +150,136 @@ func TestIsPublicIP(t *testing.T) {
 		"172.16.0.1", "192.168.1.1", "192.0.2.1", "198.18.0.1",
 		"198.51.100.1", "203.0.113.1", "224.0.0.1", "240.0.0.1", "255.255.255.255",
 		"::1", "::", "fc00::1", "fe80::1", "ff02::1", "2001:db8::1",
-		"2001::1", "64:ff9b::1",
+		"2001::1", "64:ff9b::1", "2002::1", "2001:1::1", "::ffff:127.0.0.1",
 	}
 	for _, s := range private {
 		if IsPublicIP(netip.MustParseAddr(s)) {
 			t.Errorf("IsPublicIP(%s) = true", s)
+		}
+	}
+	if IsPublicIP(netip.Addr{}) {
+		t.Error("IsPublicIP(invalid) = true")
+	}
+}
+
+func TestIsPublicIPSpecialUseBoundaries(t *testing.T) {
+	tests := []struct {
+		addr string
+		want bool
+	}{
+		// 0.0.0.0/8
+		{"0.0.0.0", false},
+		{"0.255.255.255", false},
+		{"1.0.0.0", true},
+		// 10.0.0.0/8
+		{"9.255.255.255", true},
+		{"10.0.0.0", false},
+		{"10.255.255.255", false},
+		{"11.0.0.0", true},
+		// 100.64.0.0/10
+		{"100.63.255.255", true},
+		{"100.64.0.0", false},
+		{"100.127.255.255", false},
+		{"100.128.0.0", true},
+		// 127.0.0.0/8
+		{"126.255.255.255", true},
+		{"127.0.0.0", false},
+		{"127.255.255.255", false},
+		{"128.0.0.0", true},
+		// 169.254.0.0/16
+		{"169.253.255.255", true},
+		{"169.254.0.0", false},
+		{"169.254.255.255", false},
+		{"169.255.0.0", true},
+		// 172.16.0.0/12
+		{"172.15.255.255", true},
+		{"172.16.0.0", false},
+		{"172.31.255.255", false},
+		{"172.32.0.0", true},
+		// 192.0.0.0/24
+		{"191.255.255.255", true},
+		{"192.0.0.0", false},
+		{"192.0.0.255", false},
+		{"192.0.1.0", true},
+		// 192.0.2.0/24
+		{"192.0.1.255", true},
+		{"192.0.2.0", false},
+		{"192.0.2.255", false},
+		{"192.0.3.0", true},
+		// 192.88.99.0/24
+		{"192.88.98.255", true},
+		{"192.88.99.0", false},
+		{"192.88.99.255", false},
+		{"192.88.100.0", true},
+		// 192.168.0.0/16
+		{"192.167.255.255", true},
+		{"192.168.0.0", false},
+		{"192.168.255.255", false},
+		{"192.169.0.0", true},
+		// 198.18.0.0/15
+		{"198.17.255.255", true},
+		{"198.18.0.0", false},
+		{"198.19.255.255", false},
+		{"198.20.0.0", true},
+		// 198.51.100.0/24
+		{"198.51.99.255", true},
+		{"198.51.100.0", false},
+		{"198.51.100.255", false},
+		{"198.51.101.0", true},
+		// 203.0.113.0/24
+		{"203.0.112.255", true},
+		{"203.0.113.0", false},
+		{"203.0.113.255", false},
+		{"203.0.114.0", true},
+		// 224.0.0.0/4 and 240.0.0.0/4
+		{"223.255.255.255", true},
+		{"224.0.0.0", false},
+		{"239.255.255.255", false},
+		{"240.0.0.0", false},
+		{"255.255.255.255", false},
+		// 2000::/3 and special IPv6 boundaries
+		{"1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"2000::", true},
+		{"2000::1", true},
+		{"2001::", false},
+		{"2001:0:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"2001:1::", false},
+		{"2001:1:0:ffff:ffff:ffff:ffff:ffff", false},
+		{"2001:1:1::1", true},
+		{"2001:1:ffff:ffff:ffff:ffff:ffff:ffff", true},
+		{"2001:2::", false},
+		{"2001:2:1::1", true},
+		{"2001:3::", false},
+		{"2001:3:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"2001:4:112::", false},
+		{"2001:4:113::", true},
+		{"2001:10::", false},
+		{"2001:1f:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"2001:20::", false},
+		{"2001:2f:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"2001:30::", false},
+		{"2001:3f:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"2001:40::1", true},
+		{"2001:db7:ffff:ffff:ffff:ffff:ffff:ffff", true},
+		{"2001:db8::", false},
+		{"2001:db8:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"2001:db9::1", true},
+		{"2002::", false},
+		{"2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"2001:ffff::1", true},
+		{"2003::1", true},
+		{"3fff::", false},
+		{"3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"3fff:1000::1", true},
+		{"100::1", false},
+		{"64:ff9b::1", false},
+		{"::ffff:127.0.0.1", false},
+		{"::ffff:1.1.1.1", true},
+	}
+	for _, tt := range tests {
+		addr := netip.MustParseAddr(tt.addr)
+		if got := IsPublicIP(addr); got != tt.want {
+			t.Errorf("IsPublicIP(%s) = %v, want %v", tt.addr, got, tt.want)
 		}
 	}
 }
@@ -192,40 +321,272 @@ func TestDialerRejectsRebinding(t *testing.T) {
 }
 
 func TestCheckDNSFilter(t *testing.T) {
-	ok := CheckDNSFilter(context.Background(), func(_ context.Context, host string) ([]netip.Addr, error) {
+	loopback := netip.MustParseAddr("127.0.0.1")
+	rewritten := netip.MustParseAddr("203.0.113.9")
+	probeNames := []string{
+		"localtest.me",
+		"lvh.me",
+		"127.0.0.1.nip.io",
+		"127-0-0-1.sslip.io",
+		"localhost.direct",
+	}
+	tests := []struct {
+		name       string
+		answer     func(host string) ([]netip.Addr, error)
+		wantOK     bool
+		wantDetail []string
+		wantOrder  []string
+	}{
+		{
+			name: "all pass",
+			answer: func(string) ([]netip.Addr, error) {
+				return []netip.Addr{loopback}, nil
+			},
+			wantOK: true,
+		},
+		{
+			name: "one lookup error",
+			answer: func(host string) ([]netip.Addr, error) {
+				if host == "lvh.me" {
+					return nil, errors.New("resolver blocked")
+				}
+				return []netip.Addr{loopback}, nil
+			},
+			wantDetail: []string{"lvh.me", "resolver blocked"},
+		},
+		{
+			name: "empty answer",
+			answer: func(host string) ([]netip.Addr, error) {
+				if host == "127.0.0.1.nip.io" {
+					return nil, nil
+				}
+				return []netip.Addr{loopback}, nil
+			},
+			wantDetail: []string{"127.0.0.1.nip.io", "no addresses"},
+		},
+		{
+			name: "non-loopback answer",
+			answer: func(host string) ([]netip.Addr, error) {
+				if host == "127-0-0-1.sslip.io" {
+					return []netip.Addr{rewritten}, nil
+				}
+				return []netip.Addr{loopback}, nil
+			},
+			wantDetail: []string{"127-0-0-1.sslip.io", rewritten.String()},
+		},
+		{
+			name: "loopback plus extra non-loopback",
+			answer: func(host string) ([]netip.Addr, error) {
+				if host == "localhost.direct" {
+					return []netip.Addr{loopback, rewritten}, nil
+				}
+				return []netip.Addr{loopback}, nil
+			},
+			wantDetail: []string{"localhost.direct", rewritten.String()},
+		},
+		{
+			name: "partial failures aggregate in probe order",
+			answer: func(host string) ([]netip.Addr, error) {
+				switch host {
+				case "lvh.me":
+					time.Sleep(20 * time.Millisecond)
+					return nil, errors.New("blocked")
+				case "127.0.0.1.nip.io":
+					return []netip.Addr{rewritten}, nil
+				case "localhost.direct":
+					return nil, nil
+				default:
+					return []netip.Addr{loopback}, nil
+				}
+			},
+			wantDetail: []string{"lvh.me", "blocked", "127.0.0.1.nip.io", rewritten.String(), "localhost.direct", "no addresses"},
+			wantOrder:  []string{"lvh.me", "127.0.0.1.nip.io", "localhost.direct"},
+		},
+		{
+			name: "long detail is bounded",
+			answer: func(host string) ([]netip.Addr, error) {
+				if host == "localtest.me" {
+					return nil, errors.New(strings.Repeat("x", 4096))
+				}
+				return []netip.Addr{loopback}, nil
+			},
+			wantDetail: []string{"localtest.me"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := CheckDNSFilter(context.Background(), func(_ context.Context, host string) ([]netip.Addr, error) {
+				return tt.answer(host)
+			})
+			if got.OK != tt.wantOK {
+				t.Fatalf("CheckDNSFilter OK = %v, want %v; result=%+v", got.OK, tt.wantOK, got)
+			}
+			if got.OK {
+				if got.Name != probeNames[0] {
+					t.Errorf("Name = %q, want %q", got.Name, probeNames[0])
+				}
+				if got.Detail != "" {
+					t.Errorf("Detail = %q, want empty on success", got.Detail)
+				}
+				return
+			}
+			if got.Detail == "" {
+				t.Fatal("failed diagnostic has empty Detail")
+			}
+			if len(got.Detail) > maxDNSFilterDetail {
+				t.Errorf("Detail length = %d, want <= %d", len(got.Detail), maxDNSFilterDetail)
+			}
+			for _, want := range tt.wantDetail {
+				if !strings.Contains(got.Detail, want) {
+					t.Errorf("Detail %q does not contain %q", got.Detail, want)
+				}
+			}
+			for i := 1; i < len(tt.wantOrder); i++ {
+				prev := strings.Index(got.Detail, tt.wantOrder[i-1])
+				next := strings.Index(got.Detail, tt.wantOrder[i])
+				if prev < 0 || next < 0 || prev >= next {
+					t.Errorf("Detail %q order of %q before %q is not deterministic", got.Detail, tt.wantOrder[i-1], tt.wantOrder[i])
+				}
+			}
+		})
+	}
+}
+
+func TestCheckDNSFilterUsesSharedDeadline(t *testing.T) {
+	loopback := netip.MustParseAddr("127.0.0.1")
+	start := time.Now()
+	var mu sync.Mutex
+	deadlines := make(map[string]time.Time)
+	res := CheckDNSFilter(context.Background(), func(ctx context.Context, host string) ([]netip.Addr, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return nil, errors.New("missing deadline")
+		}
+		mu.Lock()
+		deadlines[host] = deadline
+		mu.Unlock()
+		return []netip.Addr{loopback}, nil
+	})
+	if !res.OK {
+		t.Fatalf("CheckDNSFilter failed: %+v", res)
+	}
+	if len(deadlines) != len(dnsFilterProbeNames) {
+		t.Fatalf("lookup calls = %d, want %d", len(deadlines), len(dnsFilterProbeNames))
+	}
+	var shared time.Time
+	for _, name := range dnsFilterProbeNames {
+		dl, ok := deadlines[name]
+		if !ok {
+			t.Fatalf("no deadline recorded for %s", name)
+		}
+		if shared.IsZero() {
+			shared = dl
+		} else if !dl.Equal(shared) {
+			t.Errorf("%s deadline = %v, want shared %v", name, dl, shared)
+		}
+	}
+	if shared.Before(start.Add(1500*time.Millisecond)) || shared.After(start.Add(2*time.Second+200*time.Millisecond)) {
+		t.Errorf("shared deadline = %v, want about 2s after %v", shared, start)
+	}
+}
+
+func TestCheckDNSFilterTimeout(t *testing.T) {
+	parent, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	res := CheckDNSFilter(parent, func(ctx context.Context, _ string) ([]netip.Addr, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	if res.OK {
+		t.Fatalf("timed-out diagnostic OK: %+v", res)
+	}
+	if len(res.Detail) > maxDNSFilterDetail {
+		t.Errorf("Detail length = %d, want <= %d", len(res.Detail), maxDNSFilterDetail)
+	}
+	for _, name := range dnsFilterProbeNames {
+		if !strings.Contains(res.Detail, name) {
+			t.Errorf("Detail %q does not name %s", res.Detail, name)
+		}
+	}
+	if !strings.Contains(res.Detail, "deadline exceeded") {
+		t.Errorf("Detail %q does not mention the deadline", res.Detail)
+	}
+}
+
+func TestCheckDNSFilterReturnsAroundDeadlineWithBlockedLookup(t *testing.T) {
+	loopback := netip.MustParseAddr("127.0.0.1")
+	const deadline = 200 * time.Millisecond
+	parent, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
+
+	release := make(chan struct{})
+	blockedDone := make(chan struct{})
+	defer func() {
+		close(release)
+		<-blockedDone
+	}()
+
+	start := time.Now()
+	res := CheckDNSFilter(parent, func(_ context.Context, host string) ([]netip.Addr, error) {
 		if host == "localtest.me" {
-			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+			defer close(blockedDone)
+			select {
+			case <-release:
+			case <-time.After(2 * time.Second):
+			}
+			return []netip.Addr{loopback}, nil
 		}
-		return nil, errors.New("blocked")
+		return []netip.Addr{loopback}, nil
 	})
-	if !ok.OK {
-		t.Fatalf("expected OK diagnostic: %+v", ok)
+	elapsed := time.Since(start)
+	if res.OK {
+		t.Fatalf("diagnostic OK despite blocked probe: %+v", res)
 	}
-
-	blocked := CheckDNSFilter(context.Background(), func(context.Context, string) ([]netip.Addr, error) {
-		return nil, errors.New("blocked")
-	})
-	if blocked.OK || blocked.Detail == "" {
-		t.Fatalf("expected blocked diagnostic with detail: %+v", blocked)
+	if elapsed > time.Second {
+		t.Errorf("CheckDNSFilter returned after %s, want around %s deadline", elapsed, deadline)
 	}
-
-	rewritten := CheckDNSFilter(context.Background(), func(context.Context, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("203.0.113.9")}, nil
-	})
-	if rewritten.OK {
-		t.Fatalf("expected non-loopback diagnostic: %+v", rewritten)
+	if !strings.Contains(res.Detail, "localtest.me") || !strings.Contains(res.Detail, "deadline exceeded") {
+		t.Errorf("Detail %q does not attribute localtest.me to deadline exceeded", res.Detail)
 	}
+}
 
-	partial := CheckDNSFilter(context.Background(), func(_ context.Context, host string) ([]netip.Addr, error) {
-		if host == "localtest.me" {
-			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+func TestTruncateUTF8Multibyte(t *testing.T) {
+	tests := []struct {
+		in   string
+		max  int
+		want string
+	}{
+		{"abcdef", 6, "abcdef"},
+		{"abcdef", 5, "ab..."},
+		{"你好", 0, ""},
+		{"你好", 1, "."},
+		{"你好", 2, ".."},
+		{"你好", 3, "..."},
+		{"你好", 4, "..."},
+		{"ééé", 5, "é..."},
+		{"你好世界", 9, "你好..."},
+		{"你好世界", 10, "你好..."},
+	}
+	for _, tt := range tests {
+		got := truncateUTF8(tt.in, tt.max)
+		if got != tt.want {
+			t.Errorf("truncateUTF8(%q, %d) = %q, want %q", tt.in, tt.max, got, tt.want)
 		}
-		if host == "lvh.me" {
-			return []netip.Addr{netip.MustParseAddr("203.0.113.9")}, nil
+		if len(got) > tt.max {
+			t.Errorf("truncateUTF8(%q, %d) length = %d, want <= %d", tt.in, tt.max, len(got), tt.max)
 		}
-		return nil, errors.New("blocked")
-	})
-	if partial.OK {
-		t.Fatalf("expected partial-rewrite diagnostic: %+v", partial)
+		if !utf8.ValidString(got) {
+			t.Errorf("truncateUTF8(%q, %d) = %q is not valid UTF-8", tt.in, tt.max, got)
+		}
+	}
+	sample := "a你b好c世d界e"
+	for max := 0; max <= len(sample)+2; max++ {
+		got := truncateUTF8(sample, max)
+		if len(got) > max {
+			t.Errorf("truncateUTF8(%q, %d) length = %d, want <= %d", sample, max, len(got), max)
+		}
+		if !utf8.ValidString(got) {
+			t.Errorf("truncateUTF8(%q, %d) = %q is not valid UTF-8", sample, max, got)
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 
 	"mc-gost/internal/config"
@@ -13,12 +14,15 @@ import (
 const testKey = "0123456789abcdef"
 
 type fakeResolver struct {
+	mu    sync.Mutex
 	addrs map[string][]netip.Addr
 	errs  map[string]error
 	calls []string
 }
 
 func (f *fakeResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, host)
 	if err := f.errs[host]; err != nil {
 		return nil, err
