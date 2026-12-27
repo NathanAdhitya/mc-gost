@@ -103,8 +103,8 @@ security code.
      `<os>.<arch>` binary before installation or execution, and rejects
      checksum mismatches. No user config selects a download URL.
    - The mod keeps the child's stdin pipe open, launches with `--watch-stdin`,
-     and on JVM shutdown closes stdin first, waits a bounded time, then calls
-     `destroy()`/`destroyForcibly()`.
+     and on JVM shutdown closes stdin first, waits within one shared 5-second
+     total budget, then calls `destroy()`/`destroyForcibly()`.
 
 9. **Desktop-only developer mode:**
    - Only the desktop GUI exposes developer mode. Headless has no flag, setting,
@@ -281,9 +281,10 @@ fallback. The mod captures stdout/stderr through pipes.
   progress every 10 seconds or every 10% (whichever comes first); if the total
   size is unknown, log downloaded bytes every 10 seconds.
 - Keep stdin open on the child with `--watch-stdin`; forward merged
-  stdout/stderr to SLF4J. On shutdown, close stdin, wait at most 5 seconds, then
-  `destroy()` and `destroyForcibly()`. Do not log packet payloads or config
-  bodies; the mod config contains only safe overrides.
+  stdout/stderr to SLF4J. On shutdown, close stdin, share one overall 5-second
+  total wait budget across the shutdown stages, then call `destroy()` and
+  `destroyForcibly()`. Do not log packet payloads or config bodies; the mod
+  config contains only safe overrides.
 
 ## KCP implementation rules
 

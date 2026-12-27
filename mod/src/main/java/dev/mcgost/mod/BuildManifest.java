@@ -27,11 +27,9 @@ public final class BuildManifest {
     public static final String RESOURCE_NAME = "mc-gost-manifest.properties";
     public static final int MAX_MANIFEST_BYTES = 16 * 1024;
 
-    private static final List<String> PLATFORM_KEYS =
-            List.of("linux.amd64", "linux.arm64", "windows.amd64", "windows.arm64", "darwin.amd64", "darwin.arm64");
+    private static final List<String> PLATFORM_KEYS = TargetPlatform.MANIFEST_KEYS;
     private static final Pattern TAG_PATTERN = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._+-]{0,127}");
     private static final Pattern PART_PATTERN = Pattern.compile("[A-Za-z0-9_.-]+");
-    private static final Pattern SHA256_PATTERN = Pattern.compile("[0-9a-f]{64}");
 
     private final String releaseTag;
     private final String baseUrl;
@@ -109,7 +107,7 @@ public final class BuildManifest {
         Map<String, String> checksums = new LinkedHashMap<>();
         for (String key : PLATFORM_KEYS) {
             String value = values.get("sha256." + key);
-            if (!SHA256_PATTERN.matcher(value).matches()) {
+            if (!Sha256.isValidHex(value)) {
                 throw new ManifestException("invalid SHA-256 value for " + key);
             }
             checksums.put(key, value);

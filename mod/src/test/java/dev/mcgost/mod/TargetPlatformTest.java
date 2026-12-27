@@ -71,7 +71,6 @@ class TargetPlatformTest {
 
     @Test
     void resolvesUserCacheDirectories() throws Exception {
-        Path home = Path.of("/home/tester");
         assertEquals(
                 Path.of("/home/tester/.cache"),
                 CachePaths.userCacheDir("Linux", "/home/tester", Map.of()));
@@ -86,6 +85,22 @@ class TargetPlatformTest {
                 Path.of("/home/tester/Library/Caches"),
                 CachePaths.userCacheDir("Mac OS X", "/home/tester", Map.of()));
         assertEquals(
+                Path.of("/home/tester/Library/Caches"),
+                CachePaths.userCacheDir(
+                        "Darwin", "/home/tester", Map.of("LOCALAPPDATA", "C:/Users/other/AppData/Local")));
+        String localAppData = Path.of(System.getProperty("java.io.tmpdir"))
+                .toAbsolutePath()
+                .resolve("mc-gost-localappdata-test")
+                .toString();
+        assertEquals(
+                Path.of(localAppData),
+                CachePaths.userCacheDir(
+                        "Windows 11", "/home/tester", Map.of("LOCALAPPDATA", localAppData)));
+        assertEquals(
+                Path.of("/home/tester/AppData/Local"),
+                CachePaths.userCacheDir(
+                        "Windows 11", "/home/tester", Map.of("LOCALAPPDATA", "relative")));
+        assertEquals(
                 Path.of("C:/Users/tester/AppData/Local"),
                 CachePaths.userCacheDir(
                         "Windows 11", "C:/Users/tester", Map.of("LOCALAPPDATA", "C:/Users/tester/AppData/Local")));
@@ -93,5 +108,14 @@ class TargetPlatformTest {
                 Path.of("C:/Users/tester/AppData/Local"),
                 CachePaths.userCacheDir("Windows 11", "C:/Users/tester", Map.of()));
         assertThrows(IOException.class, () -> CachePaths.userCacheDir("Linux", "", Map.of()));
+    }
+
+    @Test
+    void rejectsUnknownOperatingSystemInCachePaths() {
+        UnsupportedPlatformException error = assertThrows(
+                UnsupportedPlatformException.class,
+                () -> CachePaths.userCacheDir("FreeBSD", "/home/tester", Map.of()));
+        assertTrue(error.getMessage().contains("FreeBSD"));
+        assertThrows(IOException.class, () -> CachePaths.userCacheDir("", "/home/tester", Map.of()));
     }
 }

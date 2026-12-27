@@ -41,7 +41,8 @@ public final class ModConfig {
     private static final Set<String> KNOWN_KEYS = knownKeys();
 
     private static String defaultContent() {
-        StringBuilder out = new StringBuilder("enabled=true\n\nheadless.listenPort=25565\n");
+        StringBuilder out = new StringBuilder("enabled=true\n\nheadless.listenPort=");
+        out.append(DEFAULT_LISTEN_PORT).append('\n');
         for (String key : OVERRIDE_KEYS) {
             out.append("headless.").append(key).append("=\n");
         }

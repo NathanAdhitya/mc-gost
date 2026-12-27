@@ -1,6 +1,7 @@
 package dev.mcgost.mod;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
@@ -32,6 +33,46 @@ class EntrypointGuardTest {
             throw failure;
         }));
 
+        assertTrue(log.causes.contains(failure));
+    }
+
+    @Test
+    void catchesLogSupplierFailureInsideGuardAndSkipsAction() {
+        PrintStream originalErr = System.err;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        AssertionError failure = new AssertionError("SLF4J unavailable");
+        boolean[] ran = {false};
+        try {
+            System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            assertDoesNotThrow(() -> EntrypointGuard.run(() -> {
+                throw failure;
+            }, () -> {
+                ran[0] = true;
+            }));
+        } finally {
+            System.setErr(originalErr);
+        }
+        assertFalse(ran[0], "action must not run when logger acquisition fails");
+        String stderr = captured.toString(StandardCharsets.UTF_8);
+        assertTrue(stderr.contains("entrypoint failed"));
+        assertTrue(stderr.contains("SLF4J unavailable"));
+    }
+
+    @Test
+    void usesLoggerFromSupplierAndLogsActionFailure() {
+        TestLog log = new TestLog();
+        AssertionError failure = new AssertionError("action failed");
+        boolean[] acquired = {false};
+
+        assertDoesNotThrow(() -> EntrypointGuard.run(() -> {
+            acquired[0] = true;
+            return log;
+        }, () -> {
+            throw failure;
+        }));
+
+        assertTrue(acquired[0]);
+        assertTrue(log.errors.stream().anyMatch(message -> message.contains("entrypoint failed")));
         assertTrue(log.causes.contains(failure));
     }
 

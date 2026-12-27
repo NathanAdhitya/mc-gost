@@ -2,22 +2,18 @@ package dev.mcgost.mod;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.net.http.HttpResponse;
 
 /**
  * Streaming response body subscriber that writes to a temp file and computes
@@ -35,6 +31,7 @@ final class DigestFileSubscriber implements HttpResponse.BodySubscriber<DigestFi
     private final MessageDigest digest;
     private final CompletableFuture<Result> body = new CompletableFuture<>();
     private final byte[] buffer = new byte[BUFFER_SIZE];
+    private final Object lock = new Object();
 
     private Flow.Subscription subscription;
     private OutputStream output;
@@ -59,111 +56,192 @@ final class DigestFileSubscriber implements HttpResponse.BodySubscriber<DigestFi
         return body;
     }
 
+    /**
+     * Synchronously stops all further writes, closes any open destination
+     * stream, cancels the upstream subscription, and completes the body
+     * exceptionally. Safe to call multiple times from any thread.
+     */
+    void abort(Throwable cause) {
+        Throwable failure = cause != null ? cause : new IOException("download aborted");
+        Flow.Subscription toCancel;
+        boolean complete;
+        synchronized (lock) {
+            toCancel = subscription;
+            if (!finished) {
+                finished = true;
+                closeOutputLocked();
+            }
+            complete = !body.isDone();
+        }
+        cancelQuietly(toCancel);
+        if (complete) {
+            body.completeExceptionally(failure);
+        }
+    }
+
     @Override
     public void onSubscribe(Flow.Subscription subscription) {
-        this.subscription = subscription;
-        if (contentLength > maxBytes) {
-            subscription.cancel();
-            finished = true;
-            body.completeExceptionally(new IOException(
-                    "download exceeds maximum size of " + maxBytes + " bytes"));
+        if (subscription == null) {
+            fail(new IOException("download subscription is missing"));
             return;
         }
-        try {
-            output = Files.newOutputStream(
-                    destination,
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.TRUNCATE_EXISTING,
-                    StandardOpenOption.WRITE);
-        } catch (Throwable t) {
-            subscription.cancel();
-            finished = true;
-            body.completeExceptionally(t);
-            return;
+        boolean cancelNew = false;
+        boolean request = false;
+        Throwable failure = null;
+        synchronized (lock) {
+            if (this.subscription != null) {
+                cancelNew = true;
+            } else {
+                this.subscription = subscription;
+                if (finished) {
+                    cancelNew = true;
+                } else if (contentLength > maxBytes) {
+                    finished = true;
+                    failure = new IOException("download exceeds maximum size of " + maxBytes + " bytes");
+                    cancelNew = true;
+                } else {
+                    try {
+                        output = Files.newOutputStream(
+                                destination,
+                                StandardOpenOption.CREATE,
+                                StandardOpenOption.TRUNCATE_EXISTING,
+                                StandardOpenOption.WRITE);
+                        request = true;
+                    } catch (Throwable t) {
+                        finished = true;
+                        failure = t;
+                        cancelNew = true;
+                    }
+                }
+            }
         }
-        subscription.request(1);
+        if (failure != null) {
+            cancelQuietly(subscription);
+            body.completeExceptionally(failure);
+        } else if (cancelNew) {
+            cancelQuietly(subscription);
+        } else if (request) {
+            subscription.request(1);
+        }
     }
 
     @Override
     public void onNext(List<ByteBuffer> items) {
-        if (finished || body.isDone()) {
+        if (items == null) {
+            fail(new IOException("download body items are missing"));
             return;
         }
-        try {
-            if (output == null) {
-                throw new IOException("download output is not open");
-            }
-            for (ByteBuffer item : items) {
-                while (item.hasRemaining()) {
-                    if (count >= maxBytes) {
-                        throw new IOException("download exceeds maximum size of " + maxBytes + " bytes");
-                    }
-                    long allowed = maxBytes - count;
-                    int n = (int) Math.min(Math.min(item.remaining(), buffer.length), allowed);
-                    if (n <= 0) {
-                        throw new IOException("download exceeds maximum size of " + maxBytes + " bytes");
-                    }
-                    item.get(buffer, 0, n);
-                    output.write(buffer, 0, n);
-                    digest.update(buffer, 0, n);
-                    count += n;
-                }
+        Throwable failure = null;
+        long progressCount = -1L;
+        synchronized (lock) {
+            if (finished || body.isDone()) {
+                return;
             }
             try {
-                progress.update(count, contentLength);
+                if (output == null) {
+                    throw new IOException("download output is not open");
+                }
+                for (ByteBuffer item : items) {
+                    while (item.hasRemaining()) {
+                        if (count >= maxBytes) {
+                            throw new IOException("download exceeds maximum size of " + maxBytes + " bytes");
+                        }
+                        long allowed = maxBytes - count;
+                        int n = (int) Math.min(Math.min(item.remaining(), buffer.length), allowed);
+                        if (n <= 0) {
+                            throw new IOException("download exceeds maximum size of " + maxBytes + " bytes");
+                        }
+                        item.get(buffer, 0, n);
+                        output.write(buffer, 0, n);
+                        digest.update(buffer, 0, n);
+                        count += n;
+                    }
+                }
+                progressCount = count;
+            } catch (Throwable t) {
+                failure = t;
+            }
+        }
+        if (failure != null) {
+            fail(failure);
+            return;
+        }
+        if (progressCount >= 0L) {
+            try {
+                progress.update(progressCount, contentLength);
             } catch (Throwable ignored) {
                 // Progress reporting must not fail the download.
             }
-            subscription.request(1);
-        } catch (Throwable t) {
-            fail(t);
+            Flow.Subscription next = null;
+            synchronized (lock) {
+                if (!finished && !body.isDone()) {
+                    next = subscription;
+                }
+            }
+            if (next != null) {
+                next.request(1);
+            }
         }
     }
 
     @Override
     public void onError(Throwable throwable) {
-        if (finished) {
-            return;
+        boolean complete = false;
+        synchronized (lock) {
+            if (finished) {
+                return;
+            }
+            finished = true;
+            closeOutputLocked();
+            complete = !body.isDone();
         }
-        finished = true;
-        closeQuietly();
-        body.completeExceptionally(throwable);
+        if (complete) {
+            body.completeExceptionally(throwable);
+        }
     }
 
     @Override
     public void onComplete() {
-        if (finished) {
-            return;
-        }
-        finished = true;
-        try {
-            closeQuietly();
-            if (contentLength >= 0 && contentLength != count) {
-                throw new IOException("download size did not match Content-Length");
+        Result result = null;
+        Throwable failure = null;
+        synchronized (lock) {
+            if (finished) {
+                return;
             }
-            body.complete(new Result(count, HexFormat.of().formatHex(digest.digest())));
-        } catch (Throwable t) {
-            body.completeExceptionally(t);
+            finished = true;
+            closeOutputLocked();
+            if (contentLength >= 0 && contentLength != count) {
+                failure = new IOException("download size did not match Content-Length");
+            } else {
+                result = new Result(count, Sha256.hex(digest.digest()));
+            }
+        }
+        if (failure != null) {
+            body.completeExceptionally(failure);
+        } else {
+            body.complete(result);
         }
     }
 
     private void fail(Throwable cause) {
-        if (finished) {
-            return;
-        }
-        finished = true;
-        if (subscription != null) {
-            try {
-                subscription.cancel();
-            } catch (Throwable ignored) {
-                // Nothing else to do.
+        Flow.Subscription toCancel;
+        boolean complete = false;
+        synchronized (lock) {
+            if (finished) {
+                return;
             }
+            finished = true;
+            toCancel = subscription;
+            closeOutputLocked();
+            complete = !body.isDone();
         }
-        closeQuietly();
-        body.completeExceptionally(cause);
+        cancelQuietly(toCancel);
+        if (complete) {
+            body.completeExceptionally(cause);
+        }
     }
 
-    private void closeQuietly() {
+    private void closeOutputLocked() {
         if (output != null) {
             try {
                 output.close();
@@ -171,6 +249,17 @@ final class DigestFileSubscriber implements HttpResponse.BodySubscriber<DigestFi
                 // The original failure is more useful.
             }
             output = null;
+        }
+    }
+
+    private static void cancelQuietly(Flow.Subscription subscription) {
+        if (subscription == null) {
+            return;
+        }
+        try {
+            subscription.cancel();
+        } catch (Throwable ignored) {
+            // Cancellation is best effort.
         }
     }
 }

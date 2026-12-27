@@ -5,7 +5,6 @@ import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Objects;
-import java.util.regex.Pattern;
 
 /**
  * Handles bounded download redirects. Every URL (initial and redirect hop) is
@@ -14,8 +13,6 @@ import java.util.regex.Pattern;
  */
 public final class ReleaseDownloader implements BinaryDownloader {
     public static final int MAX_REDIRECTS = 3;
-
-    private static final Pattern SHA256_PATTERN = Pattern.compile("[0-9a-f]{64}");
 
     private final HttpFetcher fetcher;
     private final DownloadUrlPolicy urlPolicy;
@@ -27,12 +24,6 @@ public final class ReleaseDownloader implements BinaryDownloader {
 
     public static ReleaseDownloader createDefault() {
         return new ReleaseDownloader(new JdkHttpFetcher(), DownloadUrlPolicy.githubOnly());
-    }
-
-    @Override
-    public DownloadResult download(URI source, Path destination, long maxBytes, Duration timeout)
-            throws IOException {
-        return download(source, destination, maxBytes, timeout, DownloadProgress.NONE);
     }
 
     @Override
@@ -66,7 +57,7 @@ public final class ReleaseDownloader implements BinaryDownloader {
                 throw new IOException("download returned no response");
             }
             if (response.statusCode() == 200) {
-                if (response.sha256() == null || !SHA256_PATTERN.matcher(response.sha256()).matches()) {
+                if (!Sha256.isValidHex(response.sha256())) {
                     throw new IOException("download response did not include a valid SHA-256 digest");
                 }
                 return new DownloadResult(response.size(), response.sha256());

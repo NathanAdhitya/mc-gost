@@ -15,6 +15,8 @@ final class FakeProcess extends Process {
     final List<String> events = new CopyOnWriteArrayList<>();
     final CountDownLatch exited = new CountDownLatch(1);
     final RecordingStdin stdin = new RecordingStdin();
+    volatile boolean waitInterrupted;
+    volatile Thread waitThread;
 
     private final byte[] output;
     private final int exitCode;
@@ -53,13 +55,24 @@ final class FakeProcess extends Process {
 
     @Override
     public int waitFor() throws InterruptedException {
-        exited.await();
+        waitThread = Thread.currentThread();
+        try {
+            exited.await();
+        } catch (InterruptedException e) {
+            waitInterrupted = true;
+            throw e;
+        }
         return exitCode;
     }
 
     @Override
     public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
-        return exited.await(timeout, unit);
+        try {
+            return exited.await(timeout, unit);
+        } catch (InterruptedException e) {
+            waitInterrupted = true;
+            throw e;
+        }
     }
 
     @Override

@@ -7,12 +7,17 @@ public final class McGostMod {
     private McGostMod() {}
 
     public static void start(Path configDir) {
-        ModLog log = ModLogs.slf4j();
+        ModLog log = null;
         try {
+            log = ModLogs.slf4j();
             LaunchController controller = LaunchController.createDefault(configDir, log);
             controller.start();
         } catch (Throwable t) {
-            log.errorSafely("mc-gost: failed to initialize launcher", t);
+            if (log != null) {
+                log.errorSafely("mc-gost: failed to initialize launcher", t);
+            } else {
+                StderrLog.write("ERROR", "mc-gost: failed to initialize launcher", t);
+            }
         }
     }
 }

@@ -13,6 +13,9 @@ import java.util.concurrent.TimeUnit;
  * retried and no Throwable escapes the worker or shutdown hook.
  */
 public final class LaunchController {
+    private static final Duration MAX_SHUTDOWN_BUDGET = Duration.ofSeconds(5);
+    private static final long MAX_SHUTDOWN_BUDGET_NANOS = MAX_SHUTDOWN_BUDGET.toNanos();
+
     public record ShutdownTimings(Duration stdinWait, Duration destroyWait, Duration forceWait) {
         public ShutdownTimings {
             requireDuration(stdinWait, "stdinWait");
@@ -21,7 +24,17 @@ public final class LaunchController {
         }
 
         public static ShutdownTimings defaults() {
-            return new ShutdownTimings(Duration.ofSeconds(5), Duration.ofSeconds(1), Duration.ofSeconds(1));
+            return new ShutdownTimings(Duration.ofSeconds(4), Duration.ofMillis(500), Duration.ofMillis(500));
+        }
+
+        /** Overall budget shared by all shutdown stages, safely clamped to 5 seconds. */
+        public Duration total() {
+            try {
+                Duration sum = stdinWait.plus(destroyWait).plus(forceWait);
+                return sum.compareTo(MAX_SHUTDOWN_BUDGET) > 0 ? MAX_SHUTDOWN_BUDGET : sum;
+            } catch (ArithmeticException e) {
+                return MAX_SHUTDOWN_BUDGET;
+            }
         }
 
         private static void requireDuration(Duration duration, String name) {
@@ -57,6 +70,7 @@ public final class LaunchController {
     private boolean started;
     private boolean shuttingDown;
     private Process process;
+    private Thread worker;
 
     public LaunchController(Path configDir, ModLog log, Dependencies dependencies, ShutdownTimings timings) {
         this.configDir = Objects.requireNonNull(configDir, "configDir");
@@ -134,15 +148,17 @@ public final class LaunchController {
                 log.errorSafely("mc-gost: could not register shutdown hook; launch disabled", t);
                 return;
             }
-            Thread worker = new Thread(this::runWorker, "mc-gost-launcher");
-            worker.setDaemon(true);
+            Thread newWorker = new Thread(this::runWorker, "mc-gost-launcher");
+            newWorker.setDaemon(true);
             synchronized (lock) {
                 if (shuttingDown) {
                     return;
                 }
+                worker = newWorker;
                 try {
-                    worker.start();
+                    newWorker.start();
                 } catch (Throwable t) {
+                    worker = null;
                     log.errorSafely("mc-gost: could not start launcher thread; launch disabled", t);
                 }
             }
@@ -156,9 +172,23 @@ public final class LaunchController {
             runWorkerStages();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.warnSafely("mc-gost: launch worker interrupted");
+            if (isShuttingDown()) {
+                log.infoSafely("mc-gost: shutdown requested before launch");
+            } else {
+                log.warnSafely("mc-gost: launch worker interrupted");
+            }
         } catch (Throwable t) {
-            log.errorSafely("mc-gost: launch failed; proxy disabled for this session", t);
+            if (isShuttingDown()) {
+                log.infoSafely("mc-gost: shutdown requested before launch");
+            } else {
+                log.errorSafely("mc-gost: launch failed; proxy disabled for this session", t);
+            }
+        } finally {
+            synchronized (lock) {
+                if (worker == Thread.currentThread()) {
+                    worker = null;
+                }
+            }
         }
     }
 
@@ -214,11 +244,19 @@ public final class LaunchController {
         }
 
         int exitCode;
+        boolean completed = false;
         try {
             exitCode = child.waitFor();
+            completed = true;
         } finally {
+            boolean alive = true;
+            try {
+                alive = child.isAlive();
+            } catch (Throwable ignored) {
+                // Treat an unknown state as alive so shutdown can still find it.
+            }
             synchronized (lock) {
-                if (process == child) {
+                if (process == child && (completed || !alive)) {
                     process = null;
                 }
             }
@@ -241,12 +279,19 @@ public final class LaunchController {
     public void shutdown() {
         try {
             Process child;
+            Thread workerToInterrupt = null;
             synchronized (lock) {
                 if (shuttingDown) {
                     return;
                 }
                 shuttingDown = true;
                 child = process;
+                if (child == null && worker != null && worker.isAlive()) {
+                    workerToInterrupt = worker;
+                }
+            }
+            if (workerToInterrupt != null) {
+                workerToInterrupt.interrupt();
             }
             if (child == null) {
                 return;
@@ -258,48 +303,87 @@ public final class LaunchController {
     }
 
     private void stopChild(Process child) {
-        log.infoSafely("mc-gost: stopping headless process");
+        long totalBudgetNanos = Math.min(toBudgetNanos(timings.total()), MAX_SHUTDOWN_BUDGET_NANOS);
+        long deadlineNanos = System.nanoTime() + totalBudgetNanos;
+        boolean[] interrupted = {false};
         try {
-            child.getOutputStream().close();
-        } catch (Throwable t) {
-            log.warnSafely("mc-gost: failed to close headless stdin", t);
-        }
-        if (waitForExit(child, timings.stdinWait())) {
-            log.infoSafely("mc-gost: headless process stopped");
-            return;
-        }
-        log.warnSafely("mc-gost: headless process did not stop after stdin closed; destroying");
-        try {
-            child.destroy();
-        } catch (Throwable t) {
-            log.warnSafely("mc-gost: failed to destroy headless process", t);
-        }
-        if (waitForExit(child, timings.destroyWait())) {
-            log.infoSafely("mc-gost: headless process destroyed");
-            return;
-        }
-        log.warnSafely("mc-gost: headless process did not stop after destroy; forcing termination");
-        try {
-            child.destroyForcibly();
-        } catch (Throwable t) {
-            log.warnSafely("mc-gost: failed to forcibly destroy headless process", t);
-        }
-        if (waitForExit(child, timings.forceWait())) {
-            log.infoSafely("mc-gost: headless process forcibly stopped");
-        } else {
-            log.warnSafely("mc-gost: headless process still running after forced termination");
+            log.infoSafely("mc-gost: stopping headless process");
+            try {
+                child.getOutputStream().close();
+            } catch (Throwable t) {
+                log.warnSafely("mc-gost: failed to close headless stdin", t);
+            }
+            long stdinBudget = Math.min(toBudgetNanos(timings.stdinWait()), remainingNanos(deadlineNanos));
+            if (waitForExit(child, stdinBudget, interrupted)) {
+                log.infoSafely("mc-gost: headless process stopped");
+                return;
+            }
+            log.warnSafely("mc-gost: headless process did not stop after stdin closed; destroying");
+            try {
+                child.destroy();
+            } catch (Throwable t) {
+                log.warnSafely("mc-gost: failed to destroy headless process", t);
+            }
+            long destroyBudget = Math.min(toBudgetNanos(timings.destroyWait()), remainingNanos(deadlineNanos));
+            if (waitForExit(child, destroyBudget, interrupted)) {
+                log.infoSafely("mc-gost: headless process destroyed");
+                return;
+            }
+            log.warnSafely("mc-gost: headless process did not stop after destroy; forcing termination");
+            try {
+                child.destroyForcibly();
+            } catch (Throwable t) {
+                log.warnSafely("mc-gost: failed to forcibly destroy headless process", t);
+            }
+            long forceBudget = Math.min(toBudgetNanos(timings.forceWait()), remainingNanos(deadlineNanos));
+            if (waitForExit(child, forceBudget, interrupted)) {
+                log.infoSafely("mc-gost: headless process forcibly stopped");
+            } else {
+                log.warnSafely("mc-gost: headless process still running after forced termination");
+            }
+        } finally {
+            if (interrupted[0]) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
-    private boolean waitForExit(Process child, Duration timeout) {
+    private boolean waitForExit(Process child, long timeoutNanos, boolean[] interrupted) {
+        long deadlineNanos = System.nanoTime() + Math.max(0L, timeoutNanos);
+        while (true) {
+            if (Thread.interrupted()) {
+                interrupted[0] = true;
+            }
+            long remainingNanos = deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0L) {
+                try {
+                    return !child.isAlive();
+                } catch (Throwable t) {
+                    log.warnSafely("mc-gost: failed while waiting for headless process", t);
+                    return false;
+                }
+            }
+            try {
+                return child.waitFor(remainingNanos, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                interrupted[0] = true;
+                // Keep waiting within the bounded deadline; restore the flag at the end.
+            } catch (Throwable t) {
+                log.warnSafely("mc-gost: failed while waiting for headless process", t);
+                return false;
+            }
+        }
+    }
+
+    private static long remainingNanos(long deadlineNanos) {
+        return Math.max(0L, deadlineNanos - System.nanoTime());
+    }
+
+    private static long toBudgetNanos(Duration duration) {
         try {
-            return child.waitFor(Math.max(0L, timeout.toMillis()), TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        } catch (Throwable t) {
-            log.warnSafely("mc-gost: failed while waiting for headless process", t);
-            return false;
+            return Math.max(0L, duration.toNanos());
+        } catch (ArithmeticException e) {
+            return Long.MAX_VALUE;
         }
     }
 

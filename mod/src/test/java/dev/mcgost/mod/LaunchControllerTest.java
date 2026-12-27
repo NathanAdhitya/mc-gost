@@ -93,11 +93,107 @@ class LaunchControllerTest {
         controller.shutdown();
         long elapsedMillis = (System.nanoTime() - start) / 1_000_000L;
 
+        assertTrue(elapsedMillis >= 100, "shutdown skipped bounded waits, took " + elapsedMillis + "ms");
         assertTrue(elapsedMillis < 2000, "shutdown must be bounded, took " + elapsedMillis + "ms");
         assertEquals(List.of("stdin-close", "destroy", "destroy-forcibly"), process.events);
         assertTrue(log.awaitWarn("did not stop after stdin closed", 2000));
         assertTrue(log.awaitWarn("did not stop after destroy", 2000));
         assertTrue(log.awaitWarn("mc-gost: headless process exited with code 1", 2000));
+    }
+
+    @Test
+    void shutdownAtDeadlineStillDestroysAndForciblyStopsChild() throws Exception {
+        TestLog log = new TestLog();
+        FakeLaunchDependencies deps = new FakeLaunchDependencies();
+        FakeProcess process = new FakeProcess(new byte[0], 1, false, false);
+        deps.process = process;
+        LaunchController controller = controller(
+                tempDir,
+                deps,
+                log,
+                new LaunchController.ShutdownTimings(Duration.ofMillis(60), Duration.ZERO, Duration.ZERO));
+        controller.start();
+        assertTrue(log.awaitInfo("mc-gost: headless process started", 3000));
+
+        long start = System.nanoTime();
+        controller.shutdown();
+        long elapsedMillis = (System.nanoTime() - start) / 1_000_000L;
+
+        assertEquals(List.of("stdin-close", "destroy", "destroy-forcibly"), process.events);
+        assertTrue(elapsedMillis < 1000, "shutdown must stay bounded, took " + elapsedMillis + "ms");
+        assertTrue(log.awaitWarn("did not stop after stdin closed", 2000));
+        assertTrue(log.awaitWarn("did not stop after destroy", 2000));
+    }
+
+    @Test
+    void interruptedShutdownStillWaitsWithinDeadlineAndRestoresFlag() throws Exception {
+        TestLog log = new TestLog();
+        FakeLaunchDependencies deps = new FakeLaunchDependencies();
+        FakeProcess process = new FakeProcess(new byte[0], 1, false, false);
+        deps.process = process;
+        LaunchController controller = controller(tempDir, deps, log, fastTimings());
+        controller.start();
+        assertTrue(log.awaitInfo("mc-gost: headless process started", 3000));
+
+        long elapsedMillis;
+        boolean restored;
+        try {
+            long start = System.nanoTime();
+            Thread.currentThread().interrupt();
+            controller.shutdown();
+            elapsedMillis = (System.nanoTime() - start) / 1_000_000L;
+            restored = Thread.currentThread().isInterrupted();
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertTrue(restored, "shutdown must restore the interrupt flag");
+        assertTrue(elapsedMillis >= 100, "interrupted shutdown skipped bounded waits: " + elapsedMillis + "ms");
+        assertTrue(elapsedMillis < 1500, "shutdown must stay bounded, took " + elapsedMillis + "ms");
+        assertEquals(List.of("stdin-close", "destroy", "destroy-forcibly"), process.events);
+        assertTrue(log.awaitWarn("did not stop after stdin closed", 2000));
+        assertTrue(log.awaitWarn("did not stop after destroy", 2000));
+    }
+
+    @Test
+    void shutdownDoesNotInterruptWorkerSupervisingLiveChild() throws Exception {
+        TestLog log = new TestLog();
+        FakeLaunchDependencies deps = new FakeLaunchDependencies();
+        FakeProcess process = FakeProcess.withOutput("", true);
+        deps.process = process;
+        LaunchController controller = controller(tempDir, deps, log, fastTimings());
+        controller.start();
+        assertTrue(log.awaitInfo("mc-gost: headless process started", 3000));
+
+        controller.shutdown();
+
+        assertTrue(log.awaitInfo("mc-gost: headless process stopped", 3000));
+        assertTrue(log.awaitInfo("mc-gost: headless process exited cleanly", 3000));
+        assertFalse(process.waitInterrupted, "supervising worker must not be interrupted");
+        assertEquals(List.of("stdin-close"), process.events);
+    }
+
+    @Test
+    void workerInterruptWhileSupervisingLeavesChildTrackedForShutdown() throws Exception {
+        TestLog log = new TestLog();
+        FakeLaunchDependencies deps = new FakeLaunchDependencies();
+        FakeProcess process = new FakeProcess(new byte[0], 1, false, false);
+        deps.process = process;
+        LaunchController controller = controller(tempDir, deps, log, fastTimings());
+        controller.start();
+        assertTrue(log.awaitInfo("mc-gost: headless process started", 3000));
+
+        assertTrue(TestLog.await(() -> process.waitThread != null, 3000));
+        Thread worker = process.waitThread;
+        worker.interrupt();
+        assertTrue(log.awaitWarn("launch worker interrupted", 3000));
+        assertTrue(process.waitInterrupted);
+
+        controller.shutdown();
+
+        assertEquals(List.of("stdin-close", "destroy", "destroy-forcibly"), process.events);
+        assertTrue(log.awaitWarn("did not stop after stdin closed", 2000));
+        assertTrue(log.awaitWarn("did not stop after destroy", 2000));
     }
 
     @Test
@@ -122,13 +218,35 @@ class LaunchControllerTest {
     }
 
     @Test
-    void defaultShutdownTimingsAreBoundedAtFiveSeconds() {
+    void defaultShutdownTimingsShareFiveSecondBudget() {
         LaunchController.ShutdownTimings defaults = LaunchController.ShutdownTimings.defaults();
-        assertEquals(Duration.ofSeconds(5), defaults.stdinWait());
+        assertEquals(Duration.ofSeconds(5), defaults.total());
+        assertTrue(defaults.total().compareTo(Duration.ofSeconds(5)) <= 0);
+        assertTrue(defaults.stdinWait().toMillis() > 0);
         assertTrue(defaults.destroyWait().toMillis() > 0);
         assertTrue(defaults.forceWait().toMillis() > 0);
-        assertTrue(
-                defaults.stdinWait().plus(defaults.destroyWait()).plus(defaults.forceWait()).toSeconds() <= 10);
+        assertTrue(defaults.stdinWait().compareTo(Duration.ofSeconds(5)) <= 0);
+    }
+
+    @Test
+    void enormousShutdownTimingsClampToFiveSecondsAndStillStopChild() throws Exception {
+        Duration huge = Duration.ofSeconds(Long.MAX_VALUE);
+        LaunchController.ShutdownTimings timings =
+                new LaunchController.ShutdownTimings(huge, huge, huge);
+        assertEquals(Duration.ofSeconds(5), timings.total());
+
+        TestLog log = new TestLog();
+        FakeLaunchDependencies deps = new FakeLaunchDependencies();
+        FakeProcess process = FakeProcess.withOutput("", true);
+        deps.process = process;
+        LaunchController controller = controller(tempDir, deps, log, timings);
+        controller.start();
+        assertTrue(log.awaitInfo("mc-gost: headless process started", 3000));
+
+        controller.shutdown();
+
+        assertEquals(List.of("stdin-close"), process.events);
+        assertTrue(log.awaitInfo("mc-gost: headless process stopped", 3000));
     }
 
     @Test
@@ -210,7 +328,7 @@ class LaunchControllerTest {
     }
 
     @Test
-    void shutdownDuringDownloadPreventsChildStart() throws Exception {
+    void shutdownDuringDownloadInterruptsWorkerAndPreventsChildStart() throws Exception {
         TestLog log = new TestLog();
         FakeLaunchDependencies deps = new FakeLaunchDependencies();
         deps.installEntered = new CountDownLatch(1);
@@ -221,10 +339,11 @@ class LaunchControllerTest {
         assertTrue(deps.installEntered.await(3, TimeUnit.SECONDS));
         assertNotNull(deps.capturedHook);
         deps.capturedHook.run();
-        deps.installRelease.countDown();
 
+        assertTrue(deps.installInterrupted.await(3, TimeUnit.SECONDS), "download worker should be interrupted");
         assertTrue(log.awaitInfo("shutdown requested before launch", 3000));
         assertEquals(0, deps.startCalls);
+        deps.installRelease.countDown();
     }
 
     @Test

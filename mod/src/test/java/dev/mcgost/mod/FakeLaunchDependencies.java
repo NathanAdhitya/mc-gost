@@ -37,6 +37,7 @@ final class FakeLaunchDependencies implements LaunchController.Dependencies {
 
     CountDownLatch installEntered = new CountDownLatch(0);
     CountDownLatch installRelease = new CountDownLatch(0);
+    CountDownLatch installInterrupted = new CountDownLatch(1);
 
     FakeLaunchDependencies() throws IOException {
         config = ModConfig.parse("");
@@ -95,6 +96,7 @@ final class FakeLaunchDependencies implements LaunchController.Dependencies {
         try {
             installRelease.await();
         } catch (InterruptedException e) {
+            installInterrupted.countDown();
             Thread.currentThread().interrupt();
             throw new IOException("interrupted while waiting in fake installer", e);
         }

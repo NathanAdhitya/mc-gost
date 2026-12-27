@@ -17,6 +17,7 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.EnumSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -315,11 +316,6 @@ class BinaryInstallerTest {
         Path cache = tempDir.resolve("cache");
         BinaryDownloader downloader = new BinaryDownloader() {
             @Override
-            public DownloadResult download(URI source, Path destination, long maxBytes, Duration timeout) {
-                throw new AssertionError("expected progress-aware download");
-            }
-
-            @Override
             public DownloadResult download(
                     URI source,
                     Path destination,
@@ -428,12 +424,7 @@ class BinaryInstallerTest {
     }
 
     static String sha256(byte[] data) throws Exception {
-        byte[] hash = MessageDigest.getInstance("SHA-256").digest(data);
-        StringBuilder out = new StringBuilder(hash.length * 2);
-        for (byte b : hash) {
-            out.append(String.format("%02x", b & 0xFF));
-        }
-        return out.toString();
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
     }
 
     private static final class FakeDownloader implements BinaryDownloader {
@@ -481,7 +472,12 @@ class BinaryInstallerTest {
         }
 
         @Override
-        public DownloadResult download(URI source, Path destination, long maxBytes, Duration timeout)
+        public DownloadResult download(
+                URI source,
+                Path destination,
+                long maxBytes,
+                Duration timeout,
+                DownloadProgress progress)
                 throws IOException {
             calls.incrementAndGet();
             urls.add(source);

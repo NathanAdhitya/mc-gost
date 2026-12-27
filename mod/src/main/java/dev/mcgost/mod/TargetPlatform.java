@@ -1,5 +1,6 @@
 package dev.mcgost.mod;
 
+import java.util.List;
 import java.util.Locale;
 
 /** Supported release platform and its headless artifact name. */
@@ -9,6 +10,15 @@ public record TargetPlatform(String os, String arch) {
     public static final String DARWIN = "darwin";
     public static final String AMD64 = "amd64";
     public static final String ARM64 = "arm64";
+
+    /** Manifest keys for the six supported headless release platforms, in release order. */
+    static final List<String> MANIFEST_KEYS = List.of(
+            LINUX + "." + AMD64,
+            LINUX + "." + ARM64,
+            WINDOWS + "." + AMD64,
+            WINDOWS + "." + ARM64,
+            DARWIN + "." + AMD64,
+            DARWIN + "." + ARM64);
 
     public TargetPlatform {
         if (os == null || os.isBlank()) {
@@ -24,21 +34,7 @@ public record TargetPlatform(String os, String arch) {
     }
 
     public static TargetPlatform detect(String osName, String osArch) throws UnsupportedPlatformException {
-        return new TargetPlatform(normalizeOs(osName), normalizeArch(osArch));
-    }
-
-    private static String normalizeOs(String osName) throws UnsupportedPlatformException {
-        String value = osName == null ? "" : osName.toLowerCase(Locale.ROOT);
-        if (value.equals("darwin") || value.contains("mac")) {
-            return DARWIN;
-        }
-        if (value.contains("windows")) {
-            return WINDOWS;
-        }
-        if (value.contains("linux")) {
-            return LINUX;
-        }
-        throw new UnsupportedPlatformException("Unsupported operating system: " + osName);
+        return new TargetPlatform(HostOs.detect(osName).id(), normalizeArch(osArch));
     }
 
     private static String normalizeArch(String osArch) throws UnsupportedPlatformException {

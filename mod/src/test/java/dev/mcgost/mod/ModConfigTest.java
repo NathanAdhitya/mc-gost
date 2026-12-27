@@ -31,6 +31,8 @@ class ModConfigTest {
         Path file = configDir.resolve(ModConfig.FILE_NAME);
         assertTrue(Files.isRegularFile(file));
         assertEquals(ModConfig.DEFAULT_CONTENT, Files.readString(file, StandardCharsets.UTF_8));
+        assertTrue(ModConfig.DEFAULT_CONTENT.contains(
+                "headless.listenPort=" + ModConfig.DEFAULT_LISTEN_PORT + "\n"));
     }
 
     @Test

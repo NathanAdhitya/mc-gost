@@ -17,9 +17,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -177,19 +180,116 @@ class JdkHttpFetcherTest {
     }
 
     @Test
-    void rejectsInvalidRequestTimeout() {
-        assertThrows(
+    void rejectsInvalidRequestTimeoutBeforeBuildingRequest() {
+        for (Duration timeout : new Duration[] {null, Duration.ZERO, Duration.ofMillis(-1)}) {
+            Path destination = tempDir.resolve("invalid-timeout.bin");
+            IOException error = assertThrows(
+                    IOException.class,
+                    () -> new JdkHttpFetcher().fetch(
+                            base.resolve("/ok"), destination, 10, timeout, DownloadProgress.NONE));
+            assertTrue(error.getMessage().contains("timeout"), error.getMessage());
+            assertFalse(error.getMessage().contains("URL"), error.getMessage());
+            assertFalse(Files.exists(destination));
+        }
+    }
+
+    @Test
+    void rejectsNullProgressListener() {
+        Path destination = tempDir.resolve("null-progress.bin");
+        IOException error = assertThrows(
                 IOException.class,
                 () -> new JdkHttpFetcher().fetch(
-                        base.resolve("/ok"), tempDir.resolve("x"), 10, Duration.ZERO, DownloadProgress.NONE));
+                        base.resolve("/ok"), destination, 10, Duration.ofSeconds(5), null));
+        assertTrue(error.getMessage().contains("progress"), error.getMessage());
+        assertFalse(Files.exists(destination));
+    }
+
+    @Test
+    void closesDestinationSynchronouslyWhenBodyStallsMidStream() throws Exception {
+        CountDownLatch firstChunkSent = new CountDownLatch(1);
+        CountDownLatch releaseLateChunk = new CountDownLatch(1);
+        CountDownLatch handlerDone = new CountDownLatch(1);
+        server.createContext("/stalled", exchange -> {
+            try {
+                exchange.sendResponseHeaders(200, 0);
+                OutputStream out = exchange.getResponseBody();
+                out.write(new byte[512]);
+                out.flush();
+                firstChunkSent.countDown();
+                releaseLateChunk.await(5, TimeUnit.SECONDS);
+                try {
+                    out.write(new byte[512]);
+                    out.flush();
+                } catch (IOException ignored) {
+                    // Client cancellation may close the connection.
+                }
+                try {
+                    out.close();
+                } catch (IOException ignored) {
+                    // Connection may already be closed by cancellation.
+                }
+            } catch (Throwable ignored) {
+                firstChunkSent.countDown();
+            } finally {
+                exchange.close();
+                handlerDone.countDown();
+            }
+        });
+
+        Path destination = tempDir.resolve("stalled.bin");
+        JdkHttpFetcher fetcher = new JdkHttpFetcher();
+        IOException[] failure = new IOException[1];
+        Throwable[] unexpected = new Throwable[1];
+        long[] elapsedNanos = new long[1];
+        CountDownLatch fetchDone = new CountDownLatch(1);
+        Thread fetchThread = new Thread(() -> {
+            long start = System.nanoTime();
+            try {
+                fetcher.fetch(
+                        base.resolve("/stalled"),
+                        destination,
+                        4096,
+                        Duration.ofMillis(500),
+                        DownloadProgress.NONE);
+                unexpected[0] = new AssertionError("fetch should time out");
+            } catch (IOException e) {
+                failure[0] = e;
+            } catch (Throwable t) {
+                unexpected[0] = t;
+            } finally {
+                elapsedNanos[0] = System.nanoTime() - start;
+                fetchDone.countDown();
+            }
+        }, "test-stalled-fetch");
+        fetchThread.setDaemon(true);
+        fetchThread.start();
+
+        IOException error = null;
+        long sizeAfterReturn = -1L;
+        try {
+            assertTrue(firstChunkSent.await(2, TimeUnit.SECONDS), "server should send the first chunk");
+            assertTrue(fetchDone.await(3, TimeUnit.SECONDS), "fetch should return after a bounded timeout");
+            fetchThread.join(1000);
+            assertFalse(fetchThread.isAlive(), "fetch thread should stop");
+            assertTrue(unexpected[0] == null, String.valueOf(unexpected[0]));
+            assertTrue(failure[0] != null, "fetch should fail with an IOException");
+            error = failure[0];
+            assertTrue(Files.exists(destination), "fetch must not delete the caller-owned destination");
+            sizeAfterReturn = Files.size(destination);
+            long elapsedMillis = elapsedNanos[0] / 1_000_000L;
+            assertTrue(elapsedMillis < 2000, "mid-body timeout took too long: " + elapsedMillis + "ms");
+        } finally {
+            releaseLateChunk.countDown();
+        }
+        assertTrue(error.getMessage().contains("timed out"), error.getMessage());
+        assertTrue(handlerDone.await(2, TimeUnit.SECONDS), "server handler should finish");
+        Thread.sleep(100);
+        assertEquals(sizeAfterReturn, Files.size(destination), "no writes may happen after fetch returns");
+        Files.delete(destination);
+        assertFalse(Files.exists(destination));
     }
 
     private static String sha256(byte[] data) throws Exception {
-        byte[] hash = MessageDigest.getInstance("SHA-256").digest(data);
-        StringBuilder out = new StringBuilder(hash.length * 2);
-        for (byte b : hash) {
-            out.append(String.format("%02x", b & 0xFF));
-        }
-        return out.toString();
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
     }
 }
