@@ -58,7 +58,7 @@ func run() error {
 	shutdown.Set(a.Shutdown)
 	defer shutdown.Shutdown()
 
-	service := ui.NewWithLogOpener(a, func(path string) error {
+	service := ui.New(a, func(path string) error {
 		return wailsApp.Env.OpenFileManager(path, false)
 	})
 	wailsApp.RegisterService(application.NewService(service))

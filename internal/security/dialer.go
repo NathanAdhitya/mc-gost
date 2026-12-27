@@ -371,7 +371,6 @@ func (d *EndpointDialer) Dial(ctx context.Context, network, _ string) (net.Conn,
 // DNSResult describes the startup DNS-rebinding diagnostic.
 type DNSResult struct {
 	OK     bool
-	Name   string
 	Detail string
 }
 
@@ -482,7 +481,7 @@ collect:
 		failures = append(failures, truncateUTF8(failure, maxDNSFilterFailurePart))
 	}
 	if len(failures) == 0 {
-		return DNSResult{OK: true, Name: names[0]}
+		return DNSResult{OK: true}
 	}
 	return DNSResult{OK: false, Detail: truncateUTF8(strings.Join(failures, "; "), maxDNSFilterDetail)}
 }

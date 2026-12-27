@@ -92,8 +92,8 @@ type Discoverer struct {
 	limiter     *tokenBucket
 
 	// onFlightWait is an unexported test hook invoked after a caller joins or
-	// creates a singleflight fetch, with the current waiter count.
-	onFlightWait func(host string, waiters int)
+	// creates a singleflight fetch.
+	onFlightWait func(host string)
 
 	mu         sync.Mutex
 	overrides  config.Overrides
@@ -122,7 +122,6 @@ type flight struct {
 	generation uint64
 	cfg        config.Config
 	err        error
-	waiters    int
 }
 
 // New returns a Discoverer. Options are copied, so later mutation of Options
@@ -211,26 +210,16 @@ func (d *Discoverer) Get(ctx context.Context, host, fallback string) (config.Con
 	}
 	call := d.flights[name]
 	if call == nil {
-		call = &flight{done: make(chan struct{}), generation: d.generation, waiters: 1}
+		call = &flight{done: make(chan struct{}), generation: d.generation}
 		d.flights[name] = call
 		go d.runFetch(name, fb, call)
-	} else {
-		call.waiters++
 	}
-	waiters := call.waiters
 	onWait := d.onFlightWait
 	d.mu.Unlock()
 
 	if onWait != nil {
-		onWait(name, waiters)
+		onWait(name)
 	}
-	defer func() {
-		d.mu.Lock()
-		if call.waiters > 0 {
-			call.waiters--
-		}
-		d.mu.Unlock()
-	}()
 
 	select {
 	case <-call.done:
@@ -319,7 +308,7 @@ func (d *Discoverer) fetch(ctx context.Context, host, fallback string) (config.C
 	if err != nil {
 		return config.Config{}, err
 	}
-	u, err := security.ValidateConfigURLWithPolicy(raw, host, d.policy)
+	u, err := security.ValidateConfigURL(raw, host, d.policy)
 	if err != nil {
 		return config.Config{}, fmt.Errorf("config URL for %q rejected: %w", host, err)
 	}
@@ -397,7 +386,7 @@ func (d *Discoverer) fetchConfig(ctx context.Context, host string, u *url.URL, o
 		return config.Config{}, fmt.Errorf("config fetch for %q: body exceeds %d bytes", host, config.MaxBody)
 	}
 
-	cfg, err := config.ParseWithOverridesAndPolicy(body, ov, d.policy)
+	cfg, err := config.Parse(body, ov, d.policy)
 	if err != nil {
 		return config.Config{}, fmt.Errorf("config for %q: %w", host, err)
 	}
@@ -428,7 +417,7 @@ func (d *Discoverer) newHTTPClient(host string) *http.Client {
 			if len(via) > maxRedirects {
 				return fmt.Errorf("too many redirects (max %d) for %q", maxRedirects, host)
 			}
-			next, err := security.ValidateConfigURLWithPolicy(req.URL.String(), host, d.policy)
+			next, err := security.ValidateConfigURL(req.URL.String(), host, d.policy)
 			if err != nil {
 				return fmt.Errorf("redirect for %q rejected: %w", host, err)
 			}

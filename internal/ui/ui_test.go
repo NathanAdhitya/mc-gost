@@ -22,7 +22,7 @@ func newTestService(t *testing.T) (*Service, *app.App, string) {
 		t.Fatalf("app.New: %v", err)
 	}
 	t.Cleanup(a.Shutdown)
-	return New(a), a, dir
+	return New(a, nil), a, dir
 }
 
 func TestServiceBindings(t *testing.T) {

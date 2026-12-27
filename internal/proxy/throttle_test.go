@@ -84,13 +84,13 @@ func TestLoginAndTransferBypassStatusThrottle(t *testing.T) {
 			})
 
 			// Consume both the per-host token and the two global tokens.
-			if !s.allowStatus("mc.example.com") {
+			if !s.throttle.allow("mc.example.com") {
 				t.Fatal("first status token denied")
 			}
-			if s.allowStatus("mc.example.com") {
+			if s.throttle.allow("mc.example.com") {
 				t.Fatal("per-host status bucket was not exhausted")
 			}
-			if s.allowStatus("other.example.com") {
+			if s.throttle.allow("other.example.com") {
 				t.Fatal("global status bucket was not exhausted")
 			}
 

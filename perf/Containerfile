@@ -6,6 +6,7 @@ ENV CGO_ENABLED=0
 COPY go.mod go.sum ./
 RUN go mod download
 COPY internal internal
+COPY e2e e2e
 COPY perf perf
 RUN go build -trimpath -ldflags="-s -w" -o /out/mc-gost-perf ./perf/cmd/perf
 

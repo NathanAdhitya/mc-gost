@@ -77,7 +77,7 @@ func Run(ctx context.Context, domain string, opts Options) (Result, error) {
 	if err != nil {
 		return Result{OK: false, Summary: err.Error()}, err
 	}
-	res := Result{Domain: host, Key: ""}
+	res := Result{Domain: host}
 	add := func(name string, ok bool, detail string) {
 		res.Checks = append(res.Checks, Check{Name: name, OK: ok, Detail: detail})
 	}

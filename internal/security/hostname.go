@@ -69,12 +69,6 @@ func ParseHost(raw string) (Host, error) {
 	return h, nil
 }
 
-// NormalizeHost is ParseHost for callers that do not need the _o fallback.
-func NormalizeHost(raw string) (string, error) {
-	h, err := ParseHost(raw)
-	return h.Name, err
-}
-
 // NormalizeDomain validates and normalizes a public DNS hostname. It does not
 // accept NUL, query, TCPShield, or "id@host" decorations.
 func NormalizeDomain(raw string) (string, error) {
@@ -225,18 +219,14 @@ func SameSite(a, b string) bool {
 	return strings.EqualFold(ea, eb)
 }
 
-// ValidateConfigURL enforces the strict config URL policy. handshakeHost must
-// already be normalized. Every redirect hop is validated with the same
-// function.
-func ValidateConfigURL(raw, handshakeHost string) (*url.URL, error) {
-	return ValidateConfigURLWithPolicy(raw, handshakeHost, nil)
-}
-
-// ValidateConfigURLWithPolicy enforces the config URL policy using policy.
-// Without developer mode it is identical to ValidateConfigURL. In developer
-// mode scheme, port, host-scope, userinfo, and fragment deviations are logged
-// as warnings and allowed; malformed URLs and resource bounds still fail.
-func ValidateConfigURLWithPolicy(raw, handshakeHost string, policy *Policy) (*url.URL, error) {
+// ValidateConfigURL enforces the config URL policy using policy. A nil policy
+// is strict. Without developer mode it enforces HTTPS, port 443, same-site
+// host, no userinfo, no fragments, and no IP literals. In developer mode
+// scheme, port, host-scope, userinfo, and fragment deviations are logged as
+// warnings and allowed; malformed URLs and resource bounds still fail.
+// handshakeHost must already be normalized. Every redirect hop is validated
+// with the same function.
+func ValidateConfigURL(raw, handshakeHost string, policy *Policy) (*url.URL, error) {
 	dev := policy.DeveloperMode()
 	if len(raw) > 2048 {
 		return nil, errors.New("config URL longer than 2048 characters")

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"mc-gost/internal/config"
 	"mc-gost/internal/logging"
@@ -306,17 +307,17 @@ func TestBindFailureRecoversOnRebind(t *testing.T) {
 
 func TestDomainLimitBookkeeping(t *testing.T) {
 	s := New(Options{PerDomainLimit: 1})
-	if !s.acquireDomain("mc.example.com") {
+	if !s.limits.acquireDomain("mc.example.com") {
 		t.Fatal("first domain slot denied")
 	}
-	if s.acquireDomain("mc.example.com") {
+	if s.limits.acquireDomain("mc.example.com") {
 		t.Fatal("second domain slot allowed")
 	}
-	s.releaseDomain("mc.example.com")
-	if !s.acquireDomain("mc.example.com") {
+	s.limits.releaseDomain("mc.example.com")
+	if !s.limits.acquireDomain("mc.example.com") {
 		t.Fatal("domain slot was not released")
 	}
-	s.releaseDomain("mc.example.com")
+	s.limits.releaseDomain("mc.example.com")
 }
 
 func TestAbortedConnectionsDoNotLeak(t *testing.T) {
@@ -391,6 +392,36 @@ func TestBucket(t *testing.T) {
 	}
 	if !b.allow(now.Add(1100 * time.Millisecond)) {
 		t.Fatal("refill did not produce a token")
+	}
+}
+
+func TestTruncateUTF8Safe(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		n    int
+		want string
+	}{
+		{name: "short", in: "abc", n: 5, want: "abc"},
+		{name: "exact", in: "abcdef", n: 6, want: "abcdef"},
+		{name: "ascii truncation", in: "abcdef", n: 3, want: "abc…"},
+		{name: "multibyte boundary", in: "aébc", n: 3, want: "aé…"},
+		{name: "multibyte split two byte rune", in: "aébc", n: 2, want: "a…"},
+		{name: "multibyte split first rune", in: "éé", n: 1, want: "…"},
+		{name: "multibyte split three byte rune", in: "€€", n: 4, want: "€…"},
+		{name: "multibyte split four byte rune", in: "😀😀", n: 5, want: "😀…"},
+		{name: "zero budget", in: "abc", n: 0, want: "…"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncate(tc.in, tc.n)
+			if got != tc.want {
+				t.Fatalf("truncate(%q, %d) = %q, want %q", tc.in, tc.n, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("truncate(%q, %d) produced invalid UTF-8: %q", tc.in, tc.n, got)
+			}
+		})
 	}
 }
 

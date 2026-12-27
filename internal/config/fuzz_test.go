@@ -19,7 +19,7 @@ func FuzzParse(f *testing.F) {
 		if len(data) > MaxBody+1 {
 			return
 		}
-		c, err := Parse(data)
+		c, err := Parse(data, Overrides{}, nil)
 		if err != nil {
 			return
 		}

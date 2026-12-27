@@ -144,7 +144,7 @@ func newHarness(t *testing.T, opts harnessOpts) *harness {
 	fixtureCfg := baseConfig()
 	fixtureCfg.Key = opts.fixtureKey
 	var err error
-	h.gost, err = gostserver.StartWithOptions(fixtureCfg, upstreamTarget, gostserver.Options{
+	h.gost, err = gostserver.Start(fixtureCfg, upstreamTarget, gostserver.Options{
 		KeepAliveSeconds: opts.fixtureKeepAliveSeconds,
 	})
 	if err != nil {
@@ -165,7 +165,7 @@ func newHarness(t *testing.T, opts harnessOpts) *harness {
 	if err != nil {
 		t.Fatalf("marshal config: %v", err)
 	}
-	h.cfg, err = config.Parse(body)
+	h.cfg, err = config.Parse(body, config.Overrides{}, nil)
 	if err != nil {
 		t.Fatalf("parse generated config: %v", err)
 	}

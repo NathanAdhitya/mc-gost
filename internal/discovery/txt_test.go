@@ -163,7 +163,7 @@ func FuzzValidateConfigURL(f *testing.F) {
 	f.Add("https://user@config.example.com:8443/config.json#frag")
 	f.Add("https://config.example.net/config.json")
 	f.Fuzz(func(t *testing.T, raw string) {
-		u, err := security.ValidateConfigURL(raw, "mc.example.com")
+		u, err := security.ValidateConfigURL(raw, "mc.example.com", nil)
 		if err != nil {
 			return
 		}

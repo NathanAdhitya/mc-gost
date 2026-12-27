@@ -66,20 +66,12 @@ type Handshake struct {
 	Legacy bool
 }
 
-// Read consumes exactly one modern Minecraft handshake frame or one
-// supported legacy 1.6 ping from br. It does not set deadlines and does
-// not replay bytes; callers that need exact replay bytes should use
-// ReadWithRaw.
-func Read(br *bufio.Reader) (*Handshake, error) {
-	hs, _, err := readHandshake(br, false)
-	return hs, err
-}
-
-// ReadWithRaw behaves like Read and also returns the exact raw bytes consumed
-// from br for the handshake, including the frame length prefix for modern
-// handshakes or the whole ping for legacy pings. Bytes left buffered in br
-// after the handshake are not included. The returned slice is bounded by
-// MaxHandshakeBytes.
+// ReadWithRaw consumes exactly one modern Minecraft handshake frame or one
+// supported legacy 1.6 ping from br and returns the exact raw bytes consumed,
+// including the frame length prefix for modern handshakes or the whole ping
+// for legacy pings. Bytes left buffered in br after the handshake are not
+// included. The returned slice is bounded by MaxHandshakeBytes. It does not
+// set deadlines.
 func ReadWithRaw(br *bufio.Reader) (*Handshake, []byte, error) {
 	return readHandshake(br, true)
 }
@@ -136,15 +128,6 @@ func (c *captureReader) ReadByte() (byte, error) {
 	return b, nil
 }
 
-// handshakeVarIntError restores the package prefix for shared wire VarInt
-// errors so handshake diagnostics stay unchanged.
-func handshakeVarIntError(err error) error {
-	if errors.Is(err, ErrVarIntTooLong) {
-		return fmt.Errorf("mcproto: %w", err)
-	}
-	return err
-}
-
 // readModern reads a VarInt length-prefixed packet frame and parses the
 // handshake payload inside it.
 func readModern(br byteSource, wantRaw bool) (*Handshake, []byte, error) {
@@ -157,7 +140,7 @@ func readModern(br byteSource, wantRaw bool) (*Handshake, []byte, error) {
 
 	frameLen, err := ReadVarInt(src)
 	if err != nil {
-		return nil, nil, fmt.Errorf("mcproto: frame length: %w", handshakeVarIntError(err))
+		return nil, nil, fmt.Errorf("mcproto: frame length: %w", err)
 	}
 	if frameLen <= 0 {
 		return nil, nil, fmt.Errorf("mcproto: invalid frame length %d", frameLen)
@@ -405,7 +388,10 @@ type payload struct {
 func (p *payload) varInt() (int32, error) {
 	v, err := ReadVarInt(p)
 	if err != nil {
-		return 0, handshakeVarIntError(err)
+		if errors.Is(err, ErrVarIntTooLong) {
+			return 0, fmt.Errorf("mcproto: %w", err)
+		}
+		return 0, err
 	}
 	return v, nil
 }

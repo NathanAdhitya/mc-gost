@@ -25,145 +25,131 @@ type overridesWire struct {
 	DSCP       json.RawMessage `json:"dscp"`
 }
 
-// overrideField describes one user-overridable field and its bounds. The same
-// table drives strict server validation, override clamping, and override
-// application so those ranges cannot drift apart.
-type overrideField struct {
-	name      string
+// intBounds holds the accepted range for one overridable integer field. The
+// same bounds drive strict server validation and override clamping so the two
+// ranges cannot drift apart.
+type intBounds struct {
 	min, max  int
 	zeroOrOne bool
-	isBool    bool
-	wireInt   func(*wire) *int
-	wireBool  func(*wire) *bool
-	cfgInt    func(*Config) *int
-	cfgBool   func(*Config) *bool
-	ovInt     func(*Overrides) **int
-	ovBool    func(*Overrides) **bool
 }
 
-func (f overrideField) validateServer(v int) error {
-	if v >= f.min && v <= f.max {
+func (b intBounds) clamp(v int) int {
+	if v < b.min {
+		return b.min
+	}
+	if v > b.max {
+		return b.max
+	}
+	return v
+}
+
+func (b intBounds) validateServer(name string, v int) error {
+	if v >= b.min && v <= b.max {
 		return nil
 	}
-	if f.zeroOrOne {
-		return fmt.Errorf("config: %s must be 0 or 1", f.name)
+	if b.zeroOrOne {
+		return fmt.Errorf("config: %s must be 0 or 1", name)
 	}
-	return fmt.Errorf("config: %s must be %d-%d", f.name, f.min, f.max)
+	return fmt.Errorf("config: %s must be %d-%d", name, b.min, b.max)
 }
 
-var overrideFields = []overrideField{
-	{
-		name: "mtu", min: 576, max: 1500,
-		wireInt: func(w *wire) *int { return w.MTU },
-		cfgInt:  func(c *Config) *int { return &c.MTU },
-		ovInt:   func(o *Overrides) **int { return &o.MTU },
-	},
-	{
-		name: "sndwnd", min: 64, max: 2048,
-		wireInt: func(w *wire) *int { return w.SndWnd },
-		cfgInt:  func(c *Config) *int { return &c.SndWnd },
-		ovInt:   func(o *Overrides) **int { return &o.SndWnd },
-	},
-	{
-		name: "rcvwnd", min: 64, max: 2048,
-		wireInt: func(w *wire) *int { return w.RcvWnd },
-		cfgInt:  func(c *Config) *int { return &c.RcvWnd },
-		ovInt:   func(o *Overrides) **int { return &o.RcvWnd },
-	},
-	{
-		name: "nodelay", min: 0, max: 1, zeroOrOne: true,
-		wireInt: func(w *wire) *int { return w.NoDelay },
-		cfgInt:  func(c *Config) *int { return &c.NoDelay },
-		ovInt:   func(o *Overrides) **int { return &o.NoDelay },
-	},
-	{
-		name: "interval", min: 10, max: 100,
-		wireInt: func(w *wire) *int { return w.Interval },
-		cfgInt:  func(c *Config) *int { return &c.Interval },
-		ovInt:   func(o *Overrides) **int { return &o.Interval },
-	},
-	{
-		name: "resend", min: 0, max: 2,
-		wireInt: func(w *wire) *int { return w.Resend },
-		cfgInt:  func(c *Config) *int { return &c.Resend },
-		ovInt:   func(o *Overrides) **int { return &o.Resend },
-	},
-	{
-		name: "nc", min: 0, max: 1, zeroOrOne: true,
-		wireInt: func(w *wire) *int { return w.NC },
-		cfgInt:  func(c *Config) *int { return &c.NC },
-		ovInt:   func(o *Overrides) **int { return &o.NC },
-	},
-	{
-		name: "acknodelay", min: 0, max: 1, isBool: true,
-		wireBool: func(w *wire) *bool { return w.AckNoDelay },
-		cfgBool:  func(c *Config) *bool { return &c.AckNoDelay },
-		ovBool:   func(o *Overrides) **bool { return &o.AckNoDelay },
-	},
-	{
-		name: "dscp", min: 0, max: 63,
-		wireInt: func(w *wire) *int { return w.DSCP },
-		cfgInt:  func(c *Config) *int { return &c.DSCP },
-		ovInt:   func(o *Overrides) **int { return &o.DSCP },
-	},
+var (
+	mtuBounds      = intBounds{min: 576, max: 1500}
+	sndWndBounds   = intBounds{min: 64, max: 2048}
+	rcvWndBounds   = intBounds{min: 64, max: 2048}
+	noDelayBounds  = intBounds{min: 0, max: 1, zeroOrOne: true}
+	intervalBounds = intBounds{min: 10, max: 100}
+	resendBounds   = intBounds{min: 0, max: 2}
+	ncBounds       = intBounds{min: 0, max: 1, zeroOrOne: true}
+	dscpBounds     = intBounds{min: 0, max: 63}
+)
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func equalIntPtr(a, b *int) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	return a == nil || *a == *b
+}
+
+func equalBoolPtr(a, b *bool) bool {
+	if (a == nil) != (b == nil) {
+		return false
+	}
+	return a == nil || *a == *b
 }
 
 // Clone returns overrides with independent pointer fields.
 func (ov Overrides) Clone() Overrides {
-	var out Overrides
-	for _, f := range overrideFields {
-		if f.isBool {
-			if p := *f.ovBool(&ov); p != nil {
-				v := *p
-				*f.ovBool(&out) = &v
-			}
-			continue
-		}
-		if p := *f.ovInt(&ov); p != nil {
-			v := *p
-			*f.ovInt(&out) = &v
-		}
+	return Overrides{
+		MTU:        cloneIntPtr(ov.MTU),
+		SndWnd:     cloneIntPtr(ov.SndWnd),
+		RcvWnd:     cloneIntPtr(ov.RcvWnd),
+		NoDelay:    cloneIntPtr(ov.NoDelay),
+		Interval:   cloneIntPtr(ov.Interval),
+		Resend:     cloneIntPtr(ov.Resend),
+		NC:         cloneIntPtr(ov.NC),
+		AckNoDelay: cloneBoolPtr(ov.AckNoDelay),
+		DSCP:       cloneIntPtr(ov.DSCP),
 	}
-	return out
 }
 
 // Equal reports whether two overrides have identical set/unset fields and
 // values. A nil pointer differs from a pointer to zero or false.
 func (ov Overrides) Equal(other Overrides) bool {
-	for _, f := range overrideFields {
-		if f.isBool {
-			a, b := *f.ovBool(&ov), *f.ovBool(&other)
-			if (a == nil) != (b == nil) {
-				return false
-			}
-			if a != nil && *a != *b {
-				return false
-			}
-			continue
-		}
-		a, b := *f.ovInt(&ov), *f.ovInt(&other)
-		if (a == nil) != (b == nil) {
-			return false
-		}
-		if a != nil && *a != *b {
-			return false
-		}
-	}
-	return true
+	return equalIntPtr(ov.MTU, other.MTU) &&
+		equalIntPtr(ov.SndWnd, other.SndWnd) &&
+		equalIntPtr(ov.RcvWnd, other.RcvWnd) &&
+		equalIntPtr(ov.NoDelay, other.NoDelay) &&
+		equalIntPtr(ov.Interval, other.Interval) &&
+		equalIntPtr(ov.Resend, other.Resend) &&
+		equalIntPtr(ov.NC, other.NC) &&
+		equalBoolPtr(ov.AckNoDelay, other.AckNoDelay) &&
+		equalIntPtr(ov.DSCP, other.DSCP)
 }
 
 // Clamp returns a cloned copy with every set value inside its safe range.
 // Unset fields stay nil and explicit zero/false values remain set.
 func (ov Overrides) Clamp() Overrides {
 	out := ov.Clone()
-	for _, f := range overrideFields {
-		if f.isBool {
-			continue
-		}
-		if p := *f.ovInt(&out); p != nil {
-			v := clamp(*p, f.min, f.max)
-			*f.ovInt(&out) = &v
-		}
+	if out.MTU != nil {
+		*out.MTU = mtuBounds.clamp(*out.MTU)
+	}
+	if out.SndWnd != nil {
+		*out.SndWnd = sndWndBounds.clamp(*out.SndWnd)
+	}
+	if out.RcvWnd != nil {
+		*out.RcvWnd = rcvWndBounds.clamp(*out.RcvWnd)
+	}
+	if out.NoDelay != nil {
+		*out.NoDelay = noDelayBounds.clamp(*out.NoDelay)
+	}
+	if out.Interval != nil {
+		*out.Interval = intervalBounds.clamp(*out.Interval)
+	}
+	if out.Resend != nil {
+		*out.Resend = resendBounds.clamp(*out.Resend)
+	}
+	if out.NC != nil {
+		*out.NC = ncBounds.clamp(*out.NC)
+	}
+	if out.DSCP != nil {
+		*out.DSCP = dscpBounds.clamp(*out.DSCP)
 	}
 	return out
 }
@@ -174,16 +160,32 @@ func (ov Overrides) Apply(c *Config) {
 	if c == nil {
 		return
 	}
-	for _, f := range overrideFields {
-		if f.isBool {
-			if p := *f.ovBool(&ov); p != nil {
-				*f.cfgBool(c) = *p
-			}
-			continue
-		}
-		if p := *f.ovInt(&ov); p != nil {
-			*f.cfgInt(c) = clamp(*p, f.min, f.max)
-		}
+	if ov.MTU != nil {
+		c.MTU = mtuBounds.clamp(*ov.MTU)
+	}
+	if ov.SndWnd != nil {
+		c.SndWnd = sndWndBounds.clamp(*ov.SndWnd)
+	}
+	if ov.RcvWnd != nil {
+		c.RcvWnd = rcvWndBounds.clamp(*ov.RcvWnd)
+	}
+	if ov.NoDelay != nil {
+		c.NoDelay = noDelayBounds.clamp(*ov.NoDelay)
+	}
+	if ov.Interval != nil {
+		c.Interval = intervalBounds.clamp(*ov.Interval)
+	}
+	if ov.Resend != nil {
+		c.Resend = resendBounds.clamp(*ov.Resend)
+	}
+	if ov.NC != nil {
+		c.NC = ncBounds.clamp(*ov.NC)
+	}
+	if ov.AckNoDelay != nil {
+		c.AckNoDelay = *ov.AckNoDelay
+	}
+	if ov.DSCP != nil {
+		c.DSCP = dscpBounds.clamp(*ov.DSCP)
 	}
 }
 

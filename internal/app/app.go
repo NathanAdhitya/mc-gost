@@ -1,4 +1,4 @@
-// Package app owns the headless application lifecycle: settings, logging,
+// Package app owns the desktop application lifecycle: settings, logging,
 // discovery, the tunnel manager, and the local proxy.
 package app
 
@@ -59,14 +59,13 @@ type Stats struct {
 	Tunnel gosttunnel.Stats `json:"tunnel"`
 }
 
-// App is the headless application core.
+// App is the desktop application core.
 type App struct {
 	mu           sync.Mutex
 	saveMu       sync.Mutex
 	opts         Options
 	settingsPath string
 	settings     settings.Settings
-	ring         *logging.Ring
 	log          *logging.Logger
 	discovery    *discovery.Discoverer
 	tunnels      *gosttunnel.Manager
@@ -76,14 +75,13 @@ type App struct {
 	dnsWarning string
 	dnsDone    chan struct{}
 	notice     string
-	startErr   error
 	started    bool
 	stopOnce   sync.Once
 }
 
 // New loads settings and constructs the core.
 func New(opts Options) (*App, error) {
-	a := &App{opts: opts, ring: logging.NewRing(2000), dnsDone: make(chan struct{})}
+	a := &App{opts: opts, dnsDone: make(chan struct{})}
 	path := opts.SettingsPath
 	if path == "" {
 		p, err := settings.Path()
@@ -102,7 +100,7 @@ func New(opts Options) (*App, error) {
 	if err != nil {
 		a.notice = fmt.Sprintf("log file disabled: %v", err)
 	}
-	a.log = logging.New(a.ring, file)
+	a.log = logging.New(logging.NewRing(2000), file)
 
 	loaded, loadErr := settings.Load(path)
 	if loadErr != nil {
@@ -141,11 +139,6 @@ func (a *App) Start() error {
 	a.mu.Unlock()
 
 	err := a.proxy.Start()
-	if err != nil {
-		a.mu.Lock()
-		a.startErr = err
-		a.mu.Unlock()
-	}
 	a.mu.Lock()
 	checkDNS := !a.opts.SkipDNSDiagnostic && a.settings.DNSFilterCheck
 	last := a.settings.LastHost
@@ -239,14 +232,7 @@ func (a *App) Status() Status {
 		Version:             a.opts.Version,
 		DeveloperMode:       a.policy.DeveloperMode(),
 	}
-	if a.startErr != nil && st.State == "Starting" {
-		st.State = "Error"
-		st.LastError = a.startErr.Error()
-	}
 	if st.DNSWarningDismissed {
-		st.DNSWarning = ""
-	}
-	if !a.settings.DNSWarningDismissed && a.dnsWarning == "" {
 		st.DNSWarning = ""
 	}
 	return st
@@ -261,10 +247,10 @@ func (a *App) Stats() Stats {
 }
 
 // Logs returns entries newer than id.
-func (a *App) Logs(id int64) []logging.Entry { return a.ring.Since(id) }
+func (a *App) Logs(id int64) []logging.Entry { return a.log.Ring().Since(id) }
 
 // ClearLogs empties the in-memory log ring.
-func (a *App) ClearLogs() { a.ring.Clear() }
+func (a *App) ClearLogs() { a.log.Ring().Clear() }
 
 // GetSettings returns a copy of the persisted settings. Each Overrides pointer
 // is detached, so callers cannot mutate the app's copy in place.
@@ -303,9 +289,6 @@ func (a *App) SaveSettings(in settings.Settings) error {
 			_ = a.proxy.Rebind(netJoin(old.ListenPort))
 			return err
 		}
-		a.mu.Lock()
-		a.startErr = nil
-		a.mu.Unlock()
 	}
 	a.mu.Lock()
 	if old.DNSFilterCheck && !in.DNSFilterCheck {
@@ -355,9 +338,6 @@ func (a *App) Retry() error {
 	if err := a.proxy.RetryListen(); err != nil {
 		return err
 	}
-	a.mu.Lock()
-	a.startErr = nil
-	a.mu.Unlock()
 	a.log.Infof("caches cleared; retrying")
 	return nil
 }

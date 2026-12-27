@@ -89,7 +89,7 @@ type entry struct {
 	generation  uint64
 	base        *trackedDialer
 	dialer      gostdialer.Dialer
-	creation    *creation
+	creation    chan struct{}
 
 	refs     int
 	health   health
@@ -100,10 +100,6 @@ type entry struct {
 	activeStreams atomic.Int64
 	upBytes       atomic.Uint64
 	downBytes     atomic.Uint64
-}
-
-type creation struct {
-	done chan struct{}
 }
 
 // Manager caches at most one healthy KCP generation per config fingerprint and
@@ -138,7 +134,7 @@ type Manager struct {
 	closed     bool
 	generation uint64
 	entries    map[*entry]struct{}
-	creators   map[string]*creation
+	creators   map[string]chan struct{}
 }
 
 // New creates a Manager with the supplied options.
@@ -164,7 +160,7 @@ func New(opts Options) *Manager {
 		streamTimeout: opts.StreamTimeout,
 		closedCh:      make(chan struct{}),
 		entries:       make(map[*entry]struct{}),
-		creators:      make(map[string]*creation),
+		creators:      make(map[string]chan struct{}),
 	}
 	m.newDialer = m.defaultDialer
 	if opts.BaseDial != nil {
@@ -257,8 +253,7 @@ func (m *Manager) acquire(ctx context.Context, fingerprint, endpoint string) (*e
 			m.mu.Unlock()
 			return e, false, nil
 		}
-		if c := m.creators[fingerprint]; c != nil {
-			done := c.done
+		if done := m.creators[fingerprint]; done != nil {
 			m.mu.Unlock()
 			select {
 			case <-done:
@@ -270,7 +265,7 @@ func (m *Manager) acquire(ctx context.Context, fingerprint, endpoint string) (*e
 			}
 		}
 
-		c := &creation{done: make(chan struct{})}
+		c := make(chan struct{})
 		e, err := m.newEntryLocked(fingerprint, endpoint, c)
 		if err != nil {
 			m.mu.Unlock()
@@ -291,7 +286,7 @@ func (m *Manager) healthyLocked(fingerprint string) *entry {
 	return nil
 }
 
-func (m *Manager) newEntryLocked(fingerprint, endpoint string, c *creation) (*entry, error) {
+func (m *Manager) newEntryLocked(fingerprint, endpoint string, c chan struct{}) (*entry, error) {
 	m.trimLocked(time.Now())
 	for len(m.entries) >= m.maxEntries {
 		if !m.evictOneLocked(time.Now()) && !m.forceCloseOldestTaintedLocked() {
@@ -558,7 +553,7 @@ func (m *Manager) finishCreationLocked(e *entry) {
 	if m.creators[e.fingerprint] == c {
 		delete(m.creators, e.fingerprint)
 	}
-	close(c.done)
+	close(c)
 }
 
 // Close shuts down the manager. New Dial calls fail immediately. Existing

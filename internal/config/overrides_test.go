@@ -270,7 +270,7 @@ func TestOverrideBoundsSharedAcrossValidationClampAndApply(t *testing.T) {
 			// Strict server parsing accepts the exact bounds.
 			for _, v := range []int{tc.min, tc.max} {
 				body := validJSON(fmt.Sprintf(`%q:%s`, tc.jsonKey, valueJSON(v)))
-				cfg, err := Parse([]byte(body))
+				cfg, err := Parse([]byte(body), Overrides{}, nil)
 				if err != nil {
 					t.Fatalf("Parse(%s=%d): %v", tc.jsonKey, v, err)
 				}
@@ -284,7 +284,7 @@ func TestOverrideBoundsSharedAcrossValidationClampAndApply(t *testing.T) {
 				// existing error text.
 				for _, v := range []int{tc.min - 1, tc.max + 1} {
 					body := validJSON(fmt.Sprintf(`%q:%d`, tc.jsonKey, v))
-					_, err := Parse([]byte(body))
+					_, err := Parse([]byte(body), Overrides{}, nil)
 					if err == nil {
 						t.Fatalf("Parse(%s=%d) accepted out-of-range value", tc.jsonKey, v)
 					}
@@ -326,12 +326,12 @@ func TestOverrideBoundsSharedAcrossValidationClampAndApply(t *testing.T) {
 						t.Errorf("Apply(%d) on %d = %d, want %d", test.in, initial, got, test.want)
 					}
 
-					parsed, err := ParseWithOverrides([]byte(validJSON("")), ov)
+					parsed, err := Parse([]byte(validJSON("")), ov, nil)
 					if err != nil {
-						t.Fatalf("ParseWithOverrides(%d): %v", test.in, err)
+						t.Fatalf("Parse(%d): %v", test.in, err)
 					}
 					if got := getConfig(parsed); got != test.want {
-						t.Errorf("ParseWithOverrides(%d) = %d, want %d", test.in, got, test.want)
+						t.Errorf("Parse(%d) = %d, want %d", test.in, got, test.want)
 					}
 				}
 			} else {
@@ -352,12 +352,12 @@ func TestOverrideBoundsSharedAcrossValidationClampAndApply(t *testing.T) {
 						t.Errorf("Apply(bool=%d) = %d", v, got)
 					}
 
-					parsed, err := ParseWithOverrides([]byte(validJSON("")), ov)
+					parsed, err := Parse([]byte(validJSON("")), ov, nil)
 					if err != nil {
-						t.Fatalf("ParseWithOverrides(bool=%d): %v", v, err)
+						t.Fatalf("Parse(bool=%d): %v", v, err)
 					}
 					if got := getConfig(parsed); got != v {
-						t.Errorf("ParseWithOverrides(bool=%d) = %d", v, got)
+						t.Errorf("Parse(bool=%d) = %d", v, got)
 					}
 				}
 			}

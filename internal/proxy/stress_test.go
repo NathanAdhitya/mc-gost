@@ -10,12 +10,28 @@ import (
 	"testing"
 	"time"
 
+	"mc-gost/internal/config"
 	"mc-gost/internal/logging"
 	"mc-gost/internal/testutil"
 )
 
 func testLogger() *logging.Logger {
 	return logging.New(logging.NewRing(200), nil)
+}
+
+// Test helpers inspect internal state under the owning mutex without adding
+// production-only accessors.
+
+func domainCountOf(l *limiter) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.domains)
+}
+
+func hostCountOf(t *statusThrottle) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.hosts)
 }
 
 func waitForGoroutineLimit(limit int, timeout time.Duration) int {
@@ -203,23 +219,23 @@ func TestRebindAndRetryListenWithActiveConnections(t *testing.T) {
 
 func TestDomainBookkeepingCleanup(t *testing.T) {
 	s := New(Options{PerDomainLimit: 2})
-	if got := s.limits.domainCount(); got != 0 {
+	if got := domainCountOf(s.limits); got != 0 {
 		t.Fatalf("initial domain count = %d", got)
 	}
 
 	for _, host := range []string{"a.example.com", "b.example.com", "c.example.com"} {
 		for i := 0; i < 2; i++ {
-			if !s.acquireDomain(host) {
+			if !s.limits.acquireDomain(host) {
 				t.Fatalf("acquire %s slot %d denied", host, i)
 			}
 		}
-		if s.acquireDomain(host) {
+		if s.limits.acquireDomain(host) {
 			t.Fatalf("acquire %s over limit allowed", host)
 		}
 		for i := 0; i < 2; i++ {
-			s.releaseDomain(host)
+			s.limits.releaseDomain(host)
 		}
-		if got := s.limits.domainCount(); got != 0 {
+		if got := domainCountOf(s.limits); got != 0 {
 			t.Fatalf("domain map retained %d entries after releasing %s", got, host)
 		}
 	}
@@ -231,18 +247,18 @@ func TestDomainBookkeepingCleanup(t *testing.T) {
 			defer wg.Done()
 			host := fmt.Sprintf("h%d.example.com", g%4)
 			for i := 0; i < 100; i++ {
-				if s.acquireDomain(host) {
-					s.releaseDomain(host)
+				if s.limits.acquireDomain(host) {
+					s.limits.releaseDomain(host)
 				}
 			}
 		}(g)
 	}
 	wg.Wait()
-	if got := s.limits.domainCount(); got != 0 {
+	if got := domainCountOf(s.limits); got != 0 {
 		t.Fatalf("domain map retained %d entries after concurrent release", got)
 	}
-	s.releaseDomain("unknown.example.com")
-	if got := s.limits.domainCount(); got != 0 {
+	s.limits.releaseDomain("unknown.example.com")
+	if got := domainCountOf(s.limits); got != 0 {
 		t.Fatalf("releasing unknown domain created %d entries", got)
 	}
 }
@@ -257,10 +273,10 @@ func TestStatusHostBucketsBounded(t *testing.T) {
 	maxHosts := 0
 	for i := 0; i < 5000; i++ {
 		host := fmt.Sprintf("host%d.example.com", i)
-		if !s.allowStatus(host) {
+		if !s.throttle.allow(host) {
 			t.Fatalf("allowStatus denied for fresh host %s", host)
 		}
-		n := s.throttle.hostCount()
+		n := hostCountOf(s.throttle)
 		if n > 1024 {
 			t.Fatalf("status host bucket map grew to %d entries", n)
 		}
@@ -278,12 +294,12 @@ func TestStatusHostBucketsBounded(t *testing.T) {
 		go func(g int) {
 			defer wg.Done()
 			for i := 0; i < 200; i++ {
-				s.allowStatus(fmt.Sprintf("g%d-h%d.example.com", g, i))
+				s.throttle.allow(fmt.Sprintf("g%d-h%d.example.com", g, i))
 			}
 		}(g)
 	}
 	wg.Wait()
-	if got := s.throttle.hostCount(); got == 0 || got > 1024 {
+	if got := hostCountOf(s.throttle); got == 0 || got > 1024 {
 		t.Fatalf("status host bucket map size after concurrent use = %d", got)
 	}
 }
@@ -362,6 +378,9 @@ func TestSnapshotStatePrecedenceAndTruncation(t *testing.T) {
 	snap = s.Snapshot()
 	if snap.State != "Connected" || snap.Active != 1 || snap.LastHost != "mc.example.com" || snap.Tunnel == "" {
 		t.Fatalf("connected snapshot = %+v", snap)
+	}
+	if snap.Key != config.RedactedKey(cfg.Key) || snap.Key == cfg.Key {
+		t.Fatalf("snapshot key = %q, want redacted", snap.Key)
 	}
 
 	// Paused beats Connected/Connecting.

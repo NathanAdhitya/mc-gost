@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"mc-gost/internal/mcproto"
 )
 
 const (
@@ -130,7 +132,7 @@ func serveConn(ctx context.Context, conn net.Conn, w Workload) error {
 	write := func(payload []byte) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		return writeFrame(conn, payload)
+		return mcproto.WriteFrame(conn, payload)
 	}
 
 	stop := make(chan struct{})
@@ -156,7 +158,7 @@ func serveConn(ctx context.Context, conn net.Conn, w Workload) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		payload, err := readFrame(br, maxFrame)
+		payload, err := mcproto.ReadFrame(br, maxFrame)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 				return nil
@@ -166,9 +168,6 @@ func serveConn(ctx context.Context, conn net.Conn, w Workload) error {
 		readFrames++
 		if readFrames <= 2 {
 			// Handshake and Login Start are ignored by the mock upstream.
-			continue
-		}
-		if len(payload) == 0 {
 			continue
 		}
 		switch payload[0] {
@@ -204,7 +203,7 @@ func runClientConn(ctx context.Context, conn net.Conn, w Workload) ClientResult 
 	write := func(payload []byte) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		return writeFrame(conn, payload)
+		return mcproto.WriteFrame(conn, payload)
 	}
 
 	wg.Add(1)
@@ -233,7 +232,7 @@ func runClientConn(ctx context.Context, conn net.Conn, w Workload) ClientResult 
 				binary.BigEndian.PutUint64(payload[1:], s)
 				binary.BigEndian.PutUint64(payload[9:], uint64(now.UnixNano()))
 				writeMu.Lock()
-				err := writeFrame(conn, payload)
+				err := mcproto.WriteFrame(conn, payload)
 				writeMu.Unlock()
 				if err != nil {
 					return
@@ -252,12 +251,9 @@ func runClientConn(ctx context.Context, conn net.Conn, w Workload) ClientResult 
 		br := bufio.NewReaderSize(conn, 32<<10)
 		_ = conn.SetReadDeadline(time.Now().Add(w.Duration + 10*time.Second))
 		for {
-			payload, err := readFrame(br, maxFrame)
+			payload, err := mcproto.ReadFrame(br, maxFrame)
 			if err != nil {
 				return
-			}
-			if len(payload) == 0 {
-				continue
 			}
 			switch payload[0] {
 			case kindPong:
@@ -355,81 +351,20 @@ func sendData(stop <-chan struct{}, chunk, rate int, write func([]byte) error) e
 
 func writeLogin(conn net.Conn) error {
 	host := []byte("mc.example.com")
-	body := appendVarInt(nil, 0)
-	body = appendVarInt(body, 763)
-	body = appendVarInt(body, len(host))
+	body := mcproto.AppendVarInt(nil, 0)
+	body = mcproto.AppendVarInt(body, 763)
+	body = mcproto.AppendVarInt(body, int32(len(host)))
 	body = append(body, host...)
-	body = append(body, 0x63, 0xdd) // port 25565
-	body = appendVarInt(body, 2)    // login
-	if err := writeFrame(conn, body); err != nil {
+	body = append(body, 0x63, 0xdd)      // port 25565
+	body = mcproto.AppendVarInt(body, 2) // login
+	if err := mcproto.WriteFrame(conn, body); err != nil {
 		return err
 	}
 	name := []byte("PerfBot")
-	login := appendVarInt(nil, 0)
-	login = appendVarInt(login, len(name))
+	login := mcproto.AppendVarInt(nil, 0)
+	login = mcproto.AppendVarInt(login, int32(len(name)))
 	login = append(login, name...)
-	return writeFrame(conn, login)
-}
-
-func writeFrame(w io.Writer, payload []byte) error {
-	frame := appendVarInt(nil, len(payload))
-	frame = append(frame, payload...)
-	for len(frame) > 0 {
-		n, err := w.Write(frame)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-		frame = frame[n:]
-	}
-	return nil
-}
-
-func readFrame(r *bufio.Reader, max int) ([]byte, error) {
-	n, err := readVarInt(r)
-	if err != nil {
-		return nil, err
-	}
-	if n < 0 || n > int32(max) {
-		return nil, fmt.Errorf("frame length %d out of range", n)
-	}
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return nil, err
-	}
-	return buf, nil
-}
-
-func readVarInt(r io.ByteReader) (int32, error) {
-	var v uint32
-	for i := 0; i < 5; i++ {
-		b, err := r.ReadByte()
-		if err != nil {
-			return 0, err
-		}
-		v |= uint32(b&0x7f) << (7 * i)
-		if b&0x80 == 0 {
-			return int32(v), nil
-		}
-	}
-	return 0, errors.New("VarInt longer than 5 bytes")
-}
-
-func appendVarInt(dst []byte, v int) []byte {
-	u := uint32(v)
-	for {
-		b := byte(u & 0x7f)
-		u >>= 7
-		if u != 0 {
-			b |= 0x80
-		}
-		dst = append(dst, b)
-		if u == 0 {
-			return dst
-		}
-	}
+	return mcproto.WriteFrame(conn, login)
 }
 
 func setNoDelay(conn net.Conn) {

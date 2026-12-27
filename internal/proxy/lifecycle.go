@@ -27,14 +27,8 @@ type lifecycle struct {
 	// launchAccept spawns the accept loop. It runs while mu is held so the
 	// acceptWG count and goroutine can never be delayed behind Close.
 	launchAccept func(*listenerState)
-}
-
-type lifecycleView struct {
-	closed    bool
-	paused    bool
-	started   bool
-	bindErr   string
-	listening string
+	// recordErr receives listener bind error messages.
+	recordErr func(string)
 }
 
 type listenResult struct {
@@ -44,11 +38,11 @@ type listenResult struct {
 	resumed    bool
 }
 
-func newLifecycle(listenAddr *string, launchAccept func(*listenerState)) *lifecycle {
-	return &lifecycle{listenAddr: listenAddr, launchAccept: launchAccept}
+func newLifecycle(listenAddr *string, launchAccept func(*listenerState), recordErr func(string)) *lifecycle {
+	return &lifecycle{listenAddr: listenAddr, launchAccept: launchAccept, recordErr: recordErr}
 }
 
-func (l *lifecycle) start(recordErr func(string)) listenResult {
+func (l *lifecycle) start() listenResult {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
@@ -57,19 +51,19 @@ func (l *lifecycle) start(recordErr func(string)) listenResult {
 	if l.listener != nil {
 		return listenResult{}
 	}
-	return l.listenLocked(recordErr)
+	return l.listenLocked()
 }
 
-func (l *lifecycle) retry(recordErr func(string)) listenResult {
+func (l *lifecycle) retry() listenResult {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed || l.paused || l.listener != nil {
 		return listenResult{}
 	}
-	return l.listenLocked(recordErr)
+	return l.listenLocked()
 }
 
-func (l *lifecycle) resume(recordErr func(string)) listenResult {
+func (l *lifecycle) resume() listenResult {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
@@ -77,19 +71,19 @@ func (l *lifecycle) resume(recordErr func(string)) listenResult {
 	}
 	if !l.paused {
 		if l.listener == nil {
-			return l.listenLocked(recordErr)
+			return l.listenLocked()
 		}
 		return listenResult{}
 	}
 	l.paused = false
-	res := l.listenLocked(recordErr)
+	res := l.listenLocked()
 	if res.err == nil {
 		res.resumed = true
 	}
 	return res
 }
 
-func (l *lifecycle) rebind(addr string, recordErr func(string)) listenResult {
+func (l *lifecycle) rebind(addr string) listenResult {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
@@ -100,7 +94,7 @@ func (l *lifecycle) rebind(addr string, recordErr func(string)) listenResult {
 	if l.paused {
 		return listenResult{}
 	}
-	return l.listenLocked(recordErr)
+	return l.listenLocked()
 }
 
 func (l *lifecycle) pause() bool {
@@ -114,20 +108,20 @@ func (l *lifecycle) pause() bool {
 	return true
 }
 
-func (l *lifecycle) listenLocked(recordErr func(string)) listenResult {
+func (l *lifecycle) listenLocked() listenResult {
 	addr := *l.listenAddr
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return l.failListenLocked(err, recordErr)
+		return l.failListenLocked(err)
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || ip.To4() == nil || !ip.IsLoopback() {
 		err = fmt.Errorf("listen address %q is not an IPv4 loopback address", addr)
-		return l.failListenLocked(err, recordErr)
+		return l.failListenLocked(err)
 	}
 	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
 	if err != nil {
-		return l.failListenLocked(err, recordErr)
+		return l.failListenLocked(err)
 	}
 	ls := &listenerState{ln: ln, stop: make(chan struct{})}
 	l.listener = ls
@@ -138,11 +132,11 @@ func (l *lifecycle) listenLocked(recordErr func(string)) listenResult {
 	return listenResult{addr: ln.Addr()}
 }
 
-func (l *lifecycle) failListenLocked(err error, recordErr func(string)) listenResult {
+func (l *lifecycle) failListenLocked(err error) listenResult {
 	msg := err.Error()
 	l.bindErr = msg
-	if recordErr != nil {
-		recordErr(msg)
+	if l.recordErr != nil {
+		l.recordErr(msg)
 	}
 	return listenResult{err: err, bindFailed: true}
 }
@@ -199,16 +193,3 @@ func (l *lifecycle) whileOpen(fn func()) bool {
 func (l *lifecycle) acceptDone() { l.acceptWG.Done() }
 
 func (l *lifecycle) waitAccept() { l.acceptWG.Wait() }
-
-func (l *lifecycle) viewLocked() lifecycleView {
-	v := lifecycleView{
-		closed:  l.closed,
-		paused:  l.paused,
-		started: l.started,
-		bindErr: l.bindErr,
-	}
-	if l.listener != nil {
-		v.listening = l.listener.ln.Addr().String()
-	}
-	return v
-}

@@ -21,7 +21,7 @@ func validJSON(extra string) string {
 func intp(v int) *int { return &v }
 
 func TestParse(t *testing.T) {
-	c, err := Parse([]byte(validJSON("")))
+	c, err := Parse([]byte(validJSON("")), Overrides{}, nil)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -35,7 +35,7 @@ func TestParse(t *testing.T) {
 
 func TestParseDefaultsAndPresets(t *testing.T) {
 	body := `{"version":1,"host":"tunnel.example.com","port":8443,"crypt":"AES","key":"0123456789abcdef","mode":"fast3"}`
-	c, err := Parse([]byte(body))
+	c, err := Parse([]byte(body), Overrides{}, nil)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestParseDefaultsAndPresets(t *testing.T) {
 
 func TestExplicitValuesBeatPreset(t *testing.T) {
 	body := `{"version":1,"host":"tunnel.example.com","port":8443,"crypt":"aes","key":"0123456789abcdef","mode":"fast3","interval":55,"mtu":1200}`
-	c, err := Parse([]byte(body))
+	c, err := Parse([]byte(body), Overrides{}, nil)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -65,15 +65,15 @@ func TestExplicitValuesBeatPreset(t *testing.T) {
 }
 
 func TestOverridesBeatServerAndClamp(t *testing.T) {
-	c, err := ParseWithOverrides([]byte(validJSON("")), Overrides{
+	c, err := Parse([]byte(validJSON("")), Overrides{
 		MTU:      intp(9000),
 		SndWnd:   intp(1),
 		Interval: intp(5),
 		DSCP:     intp(99),
 		NoDelay:  intp(7),
-	})
+	}, nil)
 	if err != nil {
-		t.Fatalf("ParseWithOverrides: %v", err)
+		t.Fatalf("Parse: %v", err)
 	}
 	if c.MTU != 1500 || c.SndWnd != 64 || c.Interval != 10 || c.DSCP != 63 || c.NoDelay != 1 {
 		t.Errorf("overrides not clamped: %+v", c)
@@ -82,7 +82,7 @@ func TestOverridesBeatServerAndClamp(t *testing.T) {
 
 func TestOverridesDoNotTouchAuthoritative(t *testing.T) {
 	ov := Overrides{}
-	c, err := ParseWithOverrides([]byte(validJSON("")), ov)
+	c, err := Parse([]byte(validJSON("")), ov, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestParseRejects(t *testing.T) {
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Parse([]byte(body)); err == nil {
+			if _, err := Parse([]byte(body), Overrides{}, nil); err == nil {
 				t.Fatalf("accepted invalid config: %s", body)
 			}
 		})
@@ -122,7 +122,7 @@ func TestParseRejects(t *testing.T) {
 
 func TestParseDeveloperModePrivateEndpoint(t *testing.T) {
 	body := `{"version":1,"host":"127.0.0.1","port":8443,"crypt":"aes","key":"0123456789abcdef"}`
-	if _, err := ParseWithOverridesAndPolicy([]byte(body), Overrides{}, nil); err == nil {
+	if _, err := Parse([]byte(body), Overrides{}, nil); err == nil {
 		t.Fatal("strict parse accepted a loopback tunnel endpoint")
 	}
 	var warning string
@@ -130,7 +130,7 @@ func TestParseDeveloperModePrivateEndpoint(t *testing.T) {
 		warning = fmt.Sprintf(format, args...)
 	})
 	p.SetDeveloperMode(true)
-	cfg, err := ParseWithOverridesAndPolicy([]byte(body), Overrides{}, p)
+	cfg, err := Parse([]byte(body), Overrides{}, p)
 	if err != nil {
 		t.Fatalf("developer parse rejected loopback endpoint: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestParseDeveloperModePrivateEndpoint(t *testing.T) {
 }
 
 func TestMetadataLayersAgree(t *testing.T) {
-	c, err := ParseWithOverrides([]byte(validJSON("")), Overrides{MTU: intp(1300), Interval: intp(45)})
+	c, err := Parse([]byte(validJSON("")), Overrides{MTU: intp(1300), Interval: intp(45)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestMetadataLayersAgree(t *testing.T) {
 }
 
 func TestFingerprintIncludesKey(t *testing.T) {
-	a, _ := Parse([]byte(validJSON("")))
+	a, _ := Parse([]byte(validJSON("")), Overrides{}, nil)
 	b := a
 	b.Key = "different-key-123"
 	if a.Fingerprint() == b.Fingerprint() {

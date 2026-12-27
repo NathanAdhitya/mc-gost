@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"unicode/utf8"
 
 	"mc-gost/internal/config"
 )
@@ -20,16 +21,6 @@ type statusState struct {
 	key      string
 	lastErr  string
 	warned   map[string]bool
-}
-
-type statusView struct {
-	lastHost string
-	tunnel   string
-	crypt    string
-	mode     string
-	mtu      int
-	key      string
-	lastErr  string
 }
 
 func newStatusState() *statusState {
@@ -72,51 +63,16 @@ func (st *statusState) markWarned(host string) bool {
 	return true
 }
 
-func (st *statusState) viewLocked() statusView {
-	return statusView{
-		lastHost: st.lastHost,
-		tunnel:   st.tunnel,
-		crypt:    st.crypt,
-		mode:     st.mode,
-		mtu:      st.mtu,
-		key:      st.key,
-		lastErr:  st.lastErr,
-	}
-}
-
-func buildSnapshot(lc lifecycleView, tr trackerView, st statusView) Snapshot {
-	state := "Waiting"
-	switch {
-	case lc.closed:
-		state = "Stopped"
-	case lc.bindErr != "":
-		state = "Error"
-	case !lc.started:
-		state = "Starting"
-	case lc.paused:
-		state = "Paused"
-	case tr.active > 0 && tr.connected > 0:
-		state = "Connected"
-	case tr.active > 0:
-		state = "Connecting"
-	}
-	return Snapshot{
-		State:     state,
-		Listening: lc.listening,
-		LastHost:  st.lastHost,
-		Tunnel:    st.tunnel,
-		Crypt:     st.crypt,
-		Mode:      st.mode,
-		MTU:       st.mtu,
-		Key:       st.key,
-		Active:    tr.active,
-		LastError: st.lastErr,
-	}
-}
-
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	if n < 0 {
+		n = 0
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }

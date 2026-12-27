@@ -51,6 +51,8 @@ type Server struct {
 // Options configures fixture-only behavior. Production servers use cfg.Metadata
 // unchanged; tests use these options to attribute client keepalive traffic.
 type Options struct {
+	// Addr is the KCP listen address. Empty defaults to "127.0.0.1:0".
+	Addr string
 	// KeepAliveSeconds overrides the fixture listener's smux keepalive
 	// interval. Zero uses the config metadata value (10 seconds).
 	KeepAliveSeconds int
@@ -59,18 +61,17 @@ type Options struct {
 // Start builds and starts the fixture. cfg supplies the KCP parameters through
 // its audited metadata layers; upstreamAddr is the only target the fixture can
 // reach, exactly as in the server contract.
-func Start(cfg config.Config, upstreamAddr string) (*Server, error) {
-	return StartWithOptions(cfg, upstreamAddr, Options{})
-}
-
-// StartWithOptions is Start with fixture-only options.
-func StartWithOptions(cfg config.Config, upstreamAddr string, opts Options) (*Server, error) {
+func Start(cfg config.Config, upstreamAddr string, opts Options) (*Server, error) {
 	if upstreamAddr == "" {
 		return nil, errors.New("gostserver: upstream address is required")
 	}
+	addr := opts.Addr
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
 
 	ln := kcp.NewListener(
-		listener.AddrOption("127.0.0.1:0"),
+		listener.AddrOption(addr),
 		listener.LoggerOption(xlogger.Nop()),
 	)
 	metadata := cfg.Metadata()

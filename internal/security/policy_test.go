@@ -16,7 +16,7 @@ func TestDeveloperPolicyRelaxesURLAndEndpoint(t *testing.T) {
 		warnings = append(warnings, fmt.Sprintf(format, args...))
 	})
 
-	if _, err := ValidateConfigURLWithPolicy("http://127.0.0.1:8080/config.json", "mc.example.com", p); err == nil {
+	if _, err := ValidateConfigURL("http://127.0.0.1:8080/config.json", "mc.example.com", p); err == nil {
 		t.Fatal("strict policy accepted unsafe URL")
 	}
 	if _, err := NormalizeEndpointHost("127.0.0.1", p); err == nil {
@@ -27,7 +27,7 @@ func TestDeveloperPolicyRelaxesURLAndEndpoint(t *testing.T) {
 	}
 
 	p.SetDeveloperMode(true)
-	u, err := ValidateConfigURLWithPolicy("http://127.0.0.1:8080/config.json", "mc.example.com", p)
+	u, err := ValidateConfigURL("http://127.0.0.1:8080/config.json", "mc.example.com", p)
 	if err != nil {
 		t.Fatalf("developer URL rejected: %v", err)
 	}
@@ -43,10 +43,10 @@ func TestDeveloperPolicyRelaxesURLAndEndpoint(t *testing.T) {
 		t.Fatalf("expected developer-mode warnings, got %d", len(warnings))
 	}
 
-	if _, err := ValidateConfigURLWithPolicy("ftp://127.0.0.1/config.json", "mc.example.com", p); err == nil {
+	if _, err := ValidateConfigURL("ftp://127.0.0.1/config.json", "mc.example.com", p); err == nil {
 		t.Fatal("developer mode accepted unsupported scheme")
 	}
-	if _, err := ValidateConfigURLWithPolicy("https://config.example.com/%zz", "mc.example.com", p); err == nil {
+	if _, err := ValidateConfigURL("https://config.example.com/%zz", "mc.example.com", p); err == nil {
 		t.Fatal("developer mode accepted malformed URL")
 	}
 }
@@ -227,7 +227,7 @@ func TestDeveloperPolicyWarnsForConfigURLIPHosts(t *testing.T) {
 	}
 	for _, raw := range urls {
 		warnings = nil
-		if _, err := ValidateConfigURLWithPolicy(raw, handshake, p); err == nil {
+		if _, err := ValidateConfigURL(raw, handshake, p); err == nil {
 			t.Errorf("strict policy accepted IP-literal config URL %q", raw)
 		}
 		if len(warnings) != 0 {
@@ -238,7 +238,7 @@ func TestDeveloperPolicyWarnsForConfigURLIPHosts(t *testing.T) {
 	p.SetDeveloperMode(true)
 	for _, raw := range urls {
 		warnings = nil
-		if _, err := ValidateConfigURLWithPolicy(raw, handshake, p); err != nil {
+		if _, err := ValidateConfigURL(raw, handshake, p); err != nil {
 			t.Errorf("developer policy rejected IP-literal config URL %q: %v", raw, err)
 			continue
 		}
@@ -251,7 +251,7 @@ func TestDeveloperPolicyWarnsForConfigURLIPHosts(t *testing.T) {
 		}
 	}
 	warnings = nil
-	if _, err := ValidateConfigURLWithPolicy("https://127.0.0.1/config.json", handshake, p); err != nil {
+	if _, err := ValidateConfigURL("https://127.0.0.1/config.json", handshake, p); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(strings.Join(warnings, "\n"), "non-public config host IP") {
@@ -265,7 +265,7 @@ func TestDeveloperPolicyWarningsArePrefixed(t *testing.T) {
 		got = fmt.Sprintf(format, args...)
 	})
 	p.SetDeveloperMode(true)
-	_, _ = ValidateConfigURLWithPolicy("http://config.example.com/config.json", "mc.example.com", p)
+	_, _ = ValidateConfigURL("http://config.example.com/config.json", "mc.example.com", p)
 	if !strings.HasPrefix(got, "developer mode: ") {
 		t.Fatalf("warning = %q, want developer mode prefix", got)
 	}

@@ -204,16 +204,10 @@ func watchStdin(ctx context.Context, r io.Reader, onShutdown func()) {
 	if r == nil || onShutdown == nil {
 		return
 	}
-	result := make(chan error, 1)
+	result := make(chan struct{}, 1)
 	go func() {
-		buf := make([]byte, 256)
-		for {
-			_, err := r.Read(buf)
-			if err != nil {
-				result <- err
-				return
-			}
-		}
+		_, _ = io.Copy(io.Discard, r)
+		result <- struct{}{}
 	}()
 	select {
 	case <-ctx.Done():

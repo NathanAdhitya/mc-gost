@@ -24,7 +24,7 @@ const testKey = "test-key-0123456789"
 func testConfig(t *testing.T, host string) config.Config {
 	t.Helper()
 	body := fmt.Sprintf(`{"version":1,"host":%q,"port":8443,"crypt":"aes","key":%q}`, host, testKey)
-	cfg, err := config.Parse([]byte(body))
+	cfg, err := config.Parse([]byte(body), config.Overrides{}, nil)
 	if err != nil {
 		t.Fatalf("config.Parse(%s): %v", host, err)
 	}

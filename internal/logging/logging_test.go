@@ -117,55 +117,6 @@ func TestMessageTruncation(t *testing.T) {
 	}
 }
 
-func TestRedactKey(t *testing.T) {
-	tests := []struct {
-		name string
-		key  string
-		want string
-	}{
-		{"empty", "", ""},
-		{"one byte", "k", "********"},
-		{"typical", "0123456789abcdef", "********"},
-		{"long", strings.Repeat("k", 256), "********"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := RedactKey(tt.key)
-			if got != tt.want {
-				t.Errorf("RedactKey(%q) = %q, want %q", tt.key, got, tt.want)
-			}
-			if tt.key != "" && strings.Contains(got, tt.key) {
-				t.Errorf("RedactKey leaked the key")
-			}
-		})
-	}
-}
-
-func TestRedactURL(t *testing.T) {
-	tests := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{"empty", "", ""},
-		{"plain", "https://config.example.com/config.json", "https://config.example.com/config.json"},
-		{"query", "https://config.example.com/config.json?token=abc", "https://config.example.com/config.json"},
-		{"fragment", "https://config.example.com/config.json#secret", "https://config.example.com/config.json"},
-		{"userinfo", "https://user:pass@config.example.com/config.json", "https://config.example.com/config.json"},
-		{"port", "https://config.example.com:8443/config.json", "https://config.example.com:8443/config.json"},
-		{"all", "https://user:pass@config.example.com:8443/config.json?token=abc#secret", "https://config.example.com:8443/config.json"},
-		{"at in path", "https://config.example.com/user@example.com", "https://config.example.com/user@example.com"},
-		{"query only", "https://config.example.com?token=abc", "https://config.example.com"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := RedactURL(tt.in); got != tt.want {
-				t.Errorf("RedactURL(%q) = %q, want %q", tt.in, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestFileCreationMode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix file modes are not meaningful on Windows")
@@ -378,18 +329,15 @@ func TestWriterLogger(t *testing.T) {
 		t.Errorf("writer logger FilePath = %q, want empty", logger.FilePath())
 	}
 	logger.Infof("hello %s", "world")
-	logger.Warnf("key=%s", RedactKey("super-secret-key"))
+	logger.Warnf("warning")
 	logger.Infof("%s", strings.Repeat("z", 10*maxMessage))
 
 	out := buf.String()
 	if !strings.Contains(out, "INFO  hello world") {
 		t.Errorf("writer output missing info line:\n%s", out)
 	}
-	if !strings.Contains(out, "WARN  key=********") {
-		t.Errorf("writer output missing redacted warning:\n%s", out)
-	}
-	if strings.Contains(out, "super-secret-key") {
-		t.Errorf("writer output leaked key:\n%s", out)
+	if !strings.Contains(out, "WARN  warning") {
+		t.Errorf("writer output missing warning line:\n%s", out)
 	}
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if len(line) > maxMessage+64 {

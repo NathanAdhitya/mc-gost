@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"mc-gost/e2e/gostserver"
 	"mc-gost/internal/config"
 	"mc-gost/internal/gosttunnel"
 	"mc-gost/internal/logging"
@@ -67,7 +68,6 @@ func RunProxy(ctx context.Context, opts ProxyOptions) error {
 		Logger:     log,
 		Discovery:  disc,
 		Tunnels:    mgr,
-		OnHost:     func(string) {},
 	})
 	if err := srv.Start(); err != nil {
 		return fmt.Errorf("perf proxy start: %w", err)
@@ -101,7 +101,7 @@ type GostOptions struct {
 // RunGost starts the GOST fixture and waits for shutdown.
 func RunGost(ctx context.Context, opts GostOptions) error {
 	cfg := KCPConfig("127.0.0.1", defaultTunnel, opts.Key, opts.FECData, opts.FECParity)
-	srv, err := StartAt(opts.Listen, cfg, opts.Upstream)
+	srv, err := gostserver.Start(cfg, opts.Upstream, gostserver.Options{Addr: opts.Listen})
 	if err != nil {
 		return err
 	}

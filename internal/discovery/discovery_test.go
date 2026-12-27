@@ -686,10 +686,10 @@ func TestSingleflightCollapsesConcurrentGets(t *testing.T) {
 	d := New(testOptions(r, env))
 
 	const callers = 10
-	joined := make(chan int, callers)
-	d.onFlightWait = func(host string, waiters int) {
+	joined := make(chan struct{}, callers)
+	d.onFlightWait = func(host string) {
 		if host == "play.example.com" {
-			joined <- waiters
+			joined <- struct{}{}
 		}
 	}
 	cfgs := make([]config.Config, callers)
@@ -713,15 +713,13 @@ func TestSingleflightCollapsesConcurrentGets(t *testing.T) {
 	// Wait deterministically until every caller has joined the in-flight
 	// fetch before releasing it.
 	deadline := time.After(2 * time.Second)
-joinedLoop:
-	for {
+	joinedCount := 0
+	for joinedCount < callers {
 		select {
-		case n := <-joined:
-			if n == callers {
-				break joinedLoop
-			}
+		case <-joined:
+			joinedCount++
 		case <-deadline:
-			t.Fatalf("only joined waiters observed; want %d", callers)
+			t.Fatalf("only %d of %d callers observed joining", joinedCount, callers)
 		}
 	}
 	close(release)

@@ -48,9 +48,9 @@ func FuzzReadWithRaw(f *testing.F) {
 	})
 }
 
-// FuzzRead asserts that arbitrary input can never panic Read and that every
-// successful parse retains a bounded amount of data: at most one MaxHost raw
-// host plus one normalized routing result.
+// FuzzRead asserts that arbitrary input can never panic handshake parsing and
+// that every successful parse retains a bounded amount of data: at most one
+// MaxHost raw host plus one normalized routing result.
 func FuzzRead(f *testing.F) {
 	padded := longHost(MaxHost)
 	seeds := [][]byte{
@@ -70,15 +70,15 @@ func FuzzRead(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		h, err := Read(bufio.NewReader(bytes.NewReader(data)))
+		h, _, err := readHandshake(bufio.NewReader(bytes.NewReader(data)), false)
 		if err != nil {
 			if h != nil {
-				t.Fatalf("Read returned handshake %+v with error %v", *h, err)
+				t.Fatalf("readHandshake returned handshake %+v with error %v", *h, err)
 			}
 			return
 		}
 		if h == nil {
-			t.Fatal("Read returned a nil handshake without an error")
+			t.Fatal("readHandshake returned a nil handshake without an error")
 		}
 		if len(h.RawHost) > MaxHost {
 			t.Fatalf("retained raw host of %d bytes, limit %d", len(h.RawHost), MaxHost)

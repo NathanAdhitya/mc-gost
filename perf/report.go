@@ -295,17 +295,13 @@ type chartMeta struct {
 }
 
 func chartMetadata(opts RunOptions) chartMeta {
-	netem := "off"
-	if opts.Netem {
-		netem = "on"
-	}
 	settings := fmt.Sprintf(
 		"%.2f Mbps (%.2f/%.2f) · %s · %d reps · par %d · TCP %s · loss %s · KCP AES fast FEC %d/%d nocomp MTU 1350 · netem %s",
 		mbps(opts.Workload.ClientBytesSec+opts.Workload.ServerBytesSec),
 		mbps(opts.Workload.ClientBytesSec), mbps(opts.Workload.ServerBytesSec),
 		opts.Workload.Duration, opts.Reps, opts.Parallel,
 		strings.Join(opts.TCPCCs, "+"), lossLabel(opts),
-		opts.FECData, opts.FECParity, netem,
+		opts.FECData, opts.FECParity, netemState(opts.Netem),
 	)
 	return chartMeta{
 		commit: fmt.Sprintf("commit %s · %s", opts.Commit, opts.CommitTime),
@@ -465,7 +461,7 @@ func writeLines(path, title, subtitle string, meta chartMeta, series ...chartSer
 			}
 			var pts []string
 			for i, v := range s.values {
-				x := float64(mL) + float64(i)/float64(maxInt(1, maxX-1))*float64(plotW)
+				x := float64(mL) + float64(i)/float64(max(1, maxX-1))*float64(plotW)
 				y := float64(mT+plotH) - v/maxY*float64(plotH)
 				pts = append(pts, fmt.Sprintf("%.1f,%.1f", x, y))
 			}
@@ -529,13 +525,6 @@ func legend(b *strings.Builder, series []chartSeries) {
 
 func writeSVG(path, body string) error {
 	return os.WriteFile(path, []byte(body), 0o644)
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 // wrapLabel wraps a short scenario label into at most three lines. Longer

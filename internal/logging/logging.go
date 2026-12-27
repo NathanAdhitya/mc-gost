@@ -1,5 +1,6 @@
-// Package logging provides a bounded in-memory log ring, optional rotating
-// file output, and redaction helpers. It never logs packet payloads or keys.
+// Package logging provides a bounded in-memory log ring, an optional rotating
+// file, and a bounded line writer. Callers must keep secrets and packet
+// payloads out of log messages.
 package logging
 
 import (
@@ -282,41 +283,4 @@ func (l *Logger) Close() {
 		return
 	}
 	_ = l.file.Close()
-}
-
-// RedactKey masks a KCP key for display. An empty key stays empty.
-func RedactKey(key string) string {
-	if key == "" {
-		return ""
-	}
-	return "********"
-}
-
-// RedactURL removes userinfo, query, and fragment from a URL for logs.
-func RedactURL(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	cut := len(raw)
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '?' || raw[i] == '#' {
-			cut = i
-			break
-		}
-	}
-	out := raw[:cut]
-	// Strip userinfo from scheme://userinfo@host. Only the authority can
-	// contain userinfo; an '@' in the path is not userinfo.
-	if i := strings.Index(out, "://"); i >= 0 {
-		start := i + 3
-		end := len(out)
-		if j := strings.IndexAny(out[start:], "/"); j >= 0 {
-			end = start + j
-		}
-		authority := out[start:end]
-		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
-			out = out[:start] + authority[at+1:] + out[end:]
-		}
-	}
-	return out
 }

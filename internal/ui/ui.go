@@ -1,4 +1,4 @@
-// Package ui exposes the headless app to the Wails frontend. It validates
+// Package ui exposes the desktop app to the Wails frontend. It validates
 // inputs and never executes commands or fetches arbitrary URLs.
 package ui
 
@@ -20,10 +20,7 @@ type Service struct {
 }
 
 // New creates the UI service. The log-folder opener is optional.
-func New(a *app.App) *Service { return &Service{app: a} }
-
-// NewWithLogOpener creates the UI service with a fixed log-folder opener.
-func NewWithLogOpener(a *app.App, open func(string) error) *Service {
+func New(a *app.App, open func(string) error) *Service {
 	return &Service{app: a, openDir: open}
 }
 

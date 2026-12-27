@@ -20,11 +20,6 @@ type connTracker struct {
 	wg          sync.WaitGroup
 }
 
-type trackerView struct {
-	active    int
-	connected int
-}
-
 func newConnTracker() *connTracker {
 	return &connTracker{
 		conns:       make(map[net.Conn]struct{}),
@@ -99,8 +94,4 @@ func (t *connTracker) stats() Stats {
 		Status:    t.statusConns,
 		Login:     t.loginConns,
 	}
-}
-
-func (t *connTracker) viewLocked() trackerView {
-	return trackerView{active: t.active, connected: t.connected}
 }

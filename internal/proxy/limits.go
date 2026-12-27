@@ -10,10 +10,6 @@ type domainLimit struct {
 	refs int
 }
 
-type hostBucket struct {
-	b *bucket
-}
-
 // limiter owns the global and per-domain connection semaphores.
 type limiter struct {
 	global         chan struct{}
@@ -75,12 +71,6 @@ func (l *limiter) releaseDomain(host string) {
 	}
 }
 
-func (l *limiter) domainCount() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.domains)
-}
-
 // statusThrottle owns the global status token bucket and bounded per-host
 // status buckets.
 type statusThrottle struct {
@@ -88,7 +78,7 @@ type statusThrottle struct {
 	perSecond float64
 	burst     float64
 	global    *bucket
-	hosts     map[string]*hostBucket
+	hosts     map[string]*bucket
 }
 
 func newStatusThrottle(perSecond, burst, globalPerSecond, globalBurst float64) *statusThrottle {
@@ -96,7 +86,7 @@ func newStatusThrottle(perSecond, burst, globalPerSecond, globalBurst float64) *
 		perSecond: perSecond,
 		burst:     burst,
 		global:    &bucket{rate: globalPerSecond, burst: globalBurst, tokens: globalBurst},
-		hosts:     make(map[string]*hostBucket),
+		hosts:     make(map[string]*bucket),
 	}
 }
 
@@ -109,17 +99,11 @@ func (t *statusThrottle) allow(host string) bool {
 	defer t.mu.Unlock()
 	hb := t.hosts[host]
 	if hb == nil {
-		hb = &hostBucket{b: &bucket{rate: t.perSecond, burst: t.burst, tokens: t.burst}}
+		hb = &bucket{rate: t.perSecond, burst: t.burst, tokens: t.burst}
 		if len(t.hosts) >= 1024 {
 			clear(t.hosts)
 		}
 		t.hosts[host] = hb
 	}
-	return hb.b.allow(now)
-}
-
-func (t *statusThrottle) hostCount() int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return len(t.hosts)
+	return hb.allow(now)
 }

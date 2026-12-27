@@ -3,6 +3,7 @@ package mcproto
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"strconv"
 	"strings"
@@ -72,7 +73,8 @@ func legacyPingBytes(protocol byte, host string, port int32) []byte {
 }
 
 func readData(data []byte) (*Handshake, error) {
-	return Read(bufio.NewReader(bytes.NewReader(data)))
+	hs, _, err := readHandshake(bufio.NewReader(bytes.NewReader(data)), false)
+	return hs, err
 }
 
 func readDataWithRaw(data []byte) (*Handshake, []byte, error) {
@@ -449,8 +451,38 @@ func TestReadLegacyTruncation(t *testing.T) {
 	}
 }
 
-// TestReadConsumesOneMessage verifies that Read leaves bytes after the
-// handshake untouched for the proxy to replay or forward.
+func TestReadVarIntErrorsPreserveCause(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{
+			name: "frame length too long",
+			data: []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0x01},
+			want: "mcproto: frame length: VarInt longer than 5 bytes",
+		},
+		{
+			name: "payload too long",
+			data: frame([]byte{0x00, 0xff, 0xff, 0xff, 0xff, 0xff}),
+			want: "mcproto: VarInt longer than 5 bytes",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := readData(tt.data)
+			if !errors.Is(err, ErrVarIntTooLong) {
+				t.Fatalf("error = %v, want ErrVarIntTooLong", err)
+			}
+			if got := err.Error(); got != tt.want {
+				t.Errorf("error = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestReadConsumesOneMessage verifies that handshake parsing leaves bytes after
+// the handshake untouched for the proxy to replay or forward.
 func TestReadConsumesOneMessage(t *testing.T) {
 	suffix := []byte("trailing bytes")
 
@@ -463,8 +495,8 @@ func TestReadConsumesOneMessage(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			br := bufio.NewReader(bytes.NewReader(tt.data))
-			if _, err := Read(br); err != nil {
-				t.Fatalf("Read: %v", err)
+			if _, _, err := readHandshake(br, false); err != nil {
+				t.Fatalf("readHandshake: %v", err)
 			}
 			rest, err := io.ReadAll(br)
 			if err != nil {

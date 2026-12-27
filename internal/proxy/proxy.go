@@ -125,20 +125,20 @@ func New(opts Options) *Server {
 		opts: opts,
 		log:  opts.Logger,
 	}
-	s.life = newLifecycle(&s.opts.ListenAddr, func(ls *listenerState) {
-		go s.acceptLoop(ls)
-	})
 	s.tracker = newConnTracker()
 	s.status = newStatusState()
 	s.limits = newLimiter(opts.GlobalLimit, opts.PerDomainLimit)
 	s.throttle = newStatusThrottle(opts.StatusPerSecond, opts.StatusBurst, opts.GlobalStatusPerSecond, opts.GlobalStatusBurst)
 	s.disc = newDiscoveryCoord(opts.Discovery, opts.DiscoveryTimeout, opts.Logger)
+	s.life = newLifecycle(&s.opts.ListenAddr, func(ls *listenerState) {
+		go s.acceptLoop(ls)
+	}, s.status.setLastError)
 	return s
 }
 
 // Start binds the listener and starts accepting.
 func (s *Server) Start() error {
-	return s.applyListenResult(s.life.start(s.status.setLastError))
+	return s.applyListenResult(s.life.start())
 }
 
 func (s *Server) applyListenResult(res listenResult) error {
@@ -192,17 +192,17 @@ func (s *Server) Pause() {
 // RetryListen attempts to bind again after a failed Start. It does nothing if
 // the proxy is already listening, paused, or closed.
 func (s *Server) RetryListen() error {
-	return s.applyListenResult(s.life.retry(s.status.setLastError))
+	return s.applyListenResult(s.life.retry())
 }
 
 // Resume starts accepting again.
 func (s *Server) Resume() error {
-	return s.applyListenResult(s.life.resume(s.status.setLastError))
+	return s.applyListenResult(s.life.resume())
 }
 
 // Rebind stops the current listener and binds a new loopback address.
 func (s *Server) Rebind(addr string) error {
-	return s.applyListenResult(s.life.rebind(addr, s.status.setLastError))
+	return s.applyListenResult(s.life.rebind(addr))
 }
 
 // Snapshot returns the current UI state. It acquires locks in the fixed order
@@ -215,7 +215,38 @@ func (s *Server) Snapshot() Snapshot {
 	defer s.tracker.mu.Unlock()
 	s.status.mu.Lock()
 	defer s.status.mu.Unlock()
-	return buildSnapshot(s.life.viewLocked(), s.tracker.viewLocked(), s.status.viewLocked())
+
+	var listening string
+	if s.life.listener != nil {
+		listening = s.life.listener.ln.Addr().String()
+	}
+	state := "Waiting"
+	switch {
+	case s.life.closed:
+		state = "Stopped"
+	case s.life.bindErr != "":
+		state = "Error"
+	case !s.life.started:
+		state = "Starting"
+	case s.life.paused:
+		state = "Paused"
+	case s.tracker.active > 0 && s.tracker.connected > 0:
+		state = "Connected"
+	case s.tracker.active > 0:
+		state = "Connecting"
+	}
+	return Snapshot{
+		State:     state,
+		Listening: listening,
+		LastHost:  s.status.lastHost,
+		Tunnel:    s.status.tunnel,
+		Crypt:     s.status.crypt,
+		Mode:      s.status.mode,
+		MTU:       s.status.mtu,
+		Key:       s.status.key,
+		Active:    s.tracker.active,
+		LastError: s.status.lastErr,
+	}
 }
 
 // Stats returns the current connection counters.
@@ -250,13 +281,13 @@ func (s *Server) acceptLoop(ls *listenerState) {
 			continue
 		}
 		backoff = 0
-		if !s.acquireGlobal() {
+		if !s.limits.acquireGlobal() {
 			s.log.Warnf("connection from %s rejected: global limit reached", conn.RemoteAddr())
 			conn.Close()
 			continue
 		}
 		if !s.startHandler(conn, ls) {
-			s.releaseGlobal()
+			s.limits.releaseGlobal()
 			conn.Close()
 			continue
 		}
@@ -270,16 +301,6 @@ func (s *Server) startHandler(conn net.Conn, ls *listenerState) bool {
 	return s.life.acceptHandler(ls, func() { s.tracker.addHandler(conn) })
 }
 
-func (s *Server) acquireGlobal() bool { return s.limits.acquireGlobal() }
-
-func (s *Server) releaseGlobal() { s.limits.releaseGlobal() }
-
-func (s *Server) track(conn net.Conn) { s.tracker.track(conn) }
-
-func (s *Server) acquireDomain(host string) bool { return s.limits.acquireDomain(host) }
-
-func (s *Server) releaseDomain(host string) { s.limits.releaseDomain(host) }
-
 // recordConnection acquires locks in the fixed order tracker.mu > status.mu.
 // The full lock order is life.mu > tracker.mu > status.mu; limits, throttle,
 // and discovery are leaves.
@@ -292,7 +313,7 @@ func (s *Server) recordConnection(host string, isStatus bool) {
 
 func (s *Server) handle(conn net.Conn) {
 	defer s.tracker.handlerDone()
-	defer s.releaseGlobal()
+	defer s.limits.releaseGlobal()
 	host := ""
 	domainHeld := false
 	defer func() {
@@ -301,10 +322,10 @@ func (s *Server) handle(conn net.Conn) {
 			s.log.Debugf("panic stack: %s", debug.Stack())
 		}
 		if domainHeld {
-			s.releaseDomain(host)
+			s.limits.releaseDomain(host)
 		}
 		conn.Close()
-		s.track(conn)
+		s.tracker.track(conn)
 	}()
 
 	br := bufio.NewReaderSize(conn, mcproto.MaxFrame)
@@ -316,7 +337,7 @@ func (s *Server) handle(conn net.Conn) {
 		return
 	}
 	host = hs.RoutingHost
-	if !s.acquireDomain(host) {
+	if !s.limits.acquireDomain(host) {
 		s.log.Warnf("connection from %s rejected: per-domain limit reached for %s", conn.RemoteAddr(), host)
 		return
 	}
@@ -327,7 +348,7 @@ func (s *Server) handle(conn net.Conn) {
 		conn.RemoteAddr(), host, hs.ProtocolVersion, hs.NextState, hs.Legacy)
 
 	if hs.NextState == 1 {
-		if !s.allowStatus(host) {
+		if !s.throttle.allow(host) {
 			s.log.Debugf("status ping throttled for %s", host)
 			return
 		}
@@ -358,11 +379,11 @@ func (s *Server) handleStatus(conn net.Conn, br *bufio.Reader, hs *mcproto.Hands
 			s.forward(conn, br, cfg, hs.RoutingHost, raw)
 			return
 		}
-		s.startDiscovery(hs.RoutingHost, hs.FallbackHost)
+		s.disc.start(hs.RoutingHost, hs.FallbackHost)
 		return
 	}
 	if _, ok := s.opts.Discovery.Cached(hs.RoutingHost); !ok {
-		s.startDiscovery(hs.RoutingHost, hs.FallbackHost)
+		s.disc.start(hs.RoutingHost, hs.FallbackHost)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(s.opts.HandshakeTimeout))
 	req, reqRaw, err := mcproto.ReadFrameWithRaw(br, maxStatusRequestPayload)
@@ -385,7 +406,7 @@ func (s *Server) handleStatus(conn net.Conn, br *bufio.Reader, hs *mcproto.Hands
 		s.forward(conn, br, cfg, hs.RoutingHost, replay)
 		return
 	}
-	if err := s.recentDiscoveryError(hs.RoutingHost); err != nil {
+	if err := s.disc.recentError(hs.RoutingHost); err != nil {
 		s.fail(hs.RoutingHost, "discovery", err)
 		return
 	}
@@ -471,14 +492,6 @@ func (s *Server) discover(ctx context.Context, host, fallback string) (config.Co
 	return s.opts.Discovery.Get(ctx, host, fallback)
 }
 
-func (s *Server) startDiscovery(host, fallback string) {
-	s.disc.start(host, fallback)
-}
-
-func (s *Server) recentDiscoveryError(host string) error {
-	return s.disc.recentError(host)
-}
-
 func (s *Server) warnConfig(host string, cfg config.Config) {
 	if len(cfg.Warnings) == 0 {
 		return
@@ -498,10 +511,6 @@ func (s *Server) fail(host, stage string, err error) {
 	}
 	s.status.setLastError(msg)
 	s.log.Errorf("%s", msg)
-}
-
-func (s *Server) allowStatus(host string) bool {
-	return s.throttle.allow(host)
 }
 
 // pipe copies both directions with half-close where the connection supports

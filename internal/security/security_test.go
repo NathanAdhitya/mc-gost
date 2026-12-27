@@ -113,7 +113,7 @@ func TestValidateConfigURL(t *testing.T) {
 		"https://config.example.com/mc-gost/config.json?x=1",
 	}
 	for _, raw := range ok {
-		if _, err := ValidateConfigURL(raw, hs); err != nil {
+		if _, err := ValidateConfigURL(raw, hs, nil); err != nil {
 			t.Errorf("ValidateConfigURL(%q) rejected: %v", raw, err)
 		}
 	}
@@ -129,7 +129,7 @@ func TestValidateConfigURL(t *testing.T) {
 		"https://config.example.com:443@evil.example.net/config.json",
 	}
 	for _, raw := range bad {
-		if _, err := ValidateConfigURL(raw, hs); err == nil {
+		if _, err := ValidateConfigURL(raw, hs, nil); err == nil {
 			t.Errorf("ValidateConfigURL(%q) accepted", raw)
 		}
 	}
@@ -431,9 +431,6 @@ func TestCheckDNSFilter(t *testing.T) {
 				t.Fatalf("CheckDNSFilter OK = %v, want %v; result=%+v", got.OK, tt.wantOK, got)
 			}
 			if got.OK {
-				if got.Name != probeNames[0] {
-					t.Errorf("Name = %q, want %q", got.Name, probeNames[0])
-				}
 				if got.Detail != "" {
 					t.Errorf("Detail = %q, want empty on success", got.Detail)
 				}

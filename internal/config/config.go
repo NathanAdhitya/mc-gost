@@ -79,26 +79,12 @@ type wire struct {
 	DSCP        *int    `json:"dscp"`
 }
 
-// Parse strictly decodes and validates a server config. Unknown fields,
-// trailing data, wrong types, and out-of-range server values fail closed.
-func Parse(body []byte) (Config, error) {
-	return parse(body, Overrides{}, nil)
-}
-
-// ParseWithOverrides parses and applies user overrides. Server values are
-// validated strictly; override values are clamped.
-func ParseWithOverrides(body []byte, ov Overrides) (Config, error) {
-	return parse(body, ov, nil)
-}
-
-// ParseWithOverridesAndPolicy parses and applies user overrides using policy.
-// Without developer mode it is identical to ParseWithOverrides. In developer
-// mode a non-public tunnel endpoint is accepted with a warning.
-func ParseWithOverridesAndPolicy(body []byte, ov Overrides, policy *security.Policy) (Config, error) {
-	return parse(body, ov, policy)
-}
-
-func parse(body []byte, ov Overrides, policy *security.Policy) (Config, error) {
+// Parse strictly decodes and validates a server config, then applies user
+// overrides and policy. Unknown fields, trailing data, wrong types, and
+// out-of-range server values fail closed; override values are clamped. Without
+// developer mode policy is strict. In developer mode a non-public tunnel
+// endpoint is accepted with a warning.
+func Parse(body []byte, ov Overrides, policy *security.Policy) (Config, error) {
 	if len(body) > MaxBody {
 		return Config{}, fmt.Errorf("config body larger than %d bytes", MaxBody)
 	}
@@ -139,7 +125,7 @@ func parse(body []byte, ov Overrides, policy *security.Policy) (Config, error) {
 	if w.Host == nil {
 		return Config{}, errors.New("config: host is required")
 	}
-	host, err := EndpointHostWithPolicy(*w.Host, policy)
+	host, err := security.NormalizeEndpointHost(*w.Host, policy)
 	if err != nil {
 		return Config{}, fmt.Errorf("config: host: %w", err)
 	}
@@ -199,21 +185,56 @@ func parse(body []byte, ov Overrides, policy *security.Policy) (Config, error) {
 	if c.Mode != "" {
 		applyMode(&c, c.Mode)
 	}
-	for _, f := range overrideFields {
-		if f.isBool {
-			if raw := f.wireBool(&w); raw != nil {
-				*f.cfgBool(&c) = *raw
-			}
-			continue
-		}
-		raw := f.wireInt(&w)
-		if raw == nil {
-			continue
-		}
-		if err := f.validateServer(*raw); err != nil {
+	if w.MTU != nil {
+		if err := mtuBounds.validateServer("mtu", *w.MTU); err != nil {
 			return Config{}, err
 		}
-		*f.cfgInt(&c) = *raw
+		c.MTU = *w.MTU
+	}
+	if w.SndWnd != nil {
+		if err := sndWndBounds.validateServer("sndwnd", *w.SndWnd); err != nil {
+			return Config{}, err
+		}
+		c.SndWnd = *w.SndWnd
+	}
+	if w.RcvWnd != nil {
+		if err := rcvWndBounds.validateServer("rcvwnd", *w.RcvWnd); err != nil {
+			return Config{}, err
+		}
+		c.RcvWnd = *w.RcvWnd
+	}
+	if w.NoDelay != nil {
+		if err := noDelayBounds.validateServer("nodelay", *w.NoDelay); err != nil {
+			return Config{}, err
+		}
+		c.NoDelay = *w.NoDelay
+	}
+	if w.Interval != nil {
+		if err := intervalBounds.validateServer("interval", *w.Interval); err != nil {
+			return Config{}, err
+		}
+		c.Interval = *w.Interval
+	}
+	if w.Resend != nil {
+		if err := resendBounds.validateServer("resend", *w.Resend); err != nil {
+			return Config{}, err
+		}
+		c.Resend = *w.Resend
+	}
+	if w.NC != nil {
+		if err := ncBounds.validateServer("nc", *w.NC); err != nil {
+			return Config{}, err
+		}
+		c.NC = *w.NC
+	}
+	if w.AckNoDelay != nil {
+		c.AckNoDelay = *w.AckNoDelay
+	}
+	if w.DSCP != nil {
+		if err := dscpBounds.validateServer("dscp", *w.DSCP); err != nil {
+			return Config{}, err
+		}
+		c.DSCP = *w.DSCP
 	}
 
 	ov.Apply(&c)
@@ -242,16 +263,6 @@ func ClampOverrides(ov Overrides) Overrides {
 	return ov.Clamp()
 }
 
-func clamp(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
 func checkFEC(data, parity int) error {
 	if data == 0 && parity == 0 {
 		return nil
@@ -263,18 +274,6 @@ func checkFEC(data, parity int) error {
 		return errors.New("config: datashard + parityshard must be at most 256")
 	}
 	return nil
-}
-
-// EndpointHost accepts a DNS name or a public IP literal. DNS answers are
-// filtered again at dial time.
-func EndpointHost(raw string) (string, error) {
-	return EndpointHostWithPolicy(raw, nil)
-}
-
-// EndpointHostWithPolicy validates a tunnel endpoint using policy. Developer
-// mode permits non-public hosts and logs a warning.
-func EndpointHostWithPolicy(raw string, policy *security.Policy) (string, error) {
-	return security.NormalizeEndpointHost(raw, policy)
 }
 
 var allowedCrypt = map[string]bool{

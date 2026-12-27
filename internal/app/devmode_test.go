@@ -55,7 +55,7 @@ func TestDeveloperModeDisableRestoresStrictValidation(t *testing.T) {
 	if _, err := security.NormalizeEndpointHost("127.0.0.1", a.policy); err != nil {
 		t.Fatalf("developer mode rejected private endpoint: %v", err)
 	}
-	if _, err := security.ValidateConfigURLWithPolicy("http://127.0.0.1:8080/config.json", "mc.example.com", a.policy); err != nil {
+	if _, err := security.ValidateConfigURL("http://127.0.0.1:8080/config.json", "mc.example.com", a.policy); err != nil {
 		t.Fatalf("developer mode rejected unsafe config URL: %v", err)
 	}
 
@@ -63,7 +63,7 @@ func TestDeveloperModeDisableRestoresStrictValidation(t *testing.T) {
 	if _, err := security.NormalizeEndpointHost("127.0.0.1", a.policy); err == nil {
 		t.Fatal("strict validation still accepted private endpoint after disable")
 	}
-	if _, err := security.ValidateConfigURLWithPolicy("http://127.0.0.1:8080/config.json", "mc.example.com", a.policy); err == nil {
+	if _, err := security.ValidateConfigURL("http://127.0.0.1:8080/config.json", "mc.example.com", a.policy); err == nil {
 		t.Fatal("strict validation still accepted unsafe config URL after disable")
 	}
 }
@@ -115,7 +115,7 @@ func TestDeveloperModeTogglesClearCaches(t *testing.T) {
 	})
 	oldTunnels.Close()
 
-	cfg, err := config.Parse([]byte(configBody))
+	cfg, err := config.Parse([]byte(configBody), config.Overrides{}, nil)
 	if err != nil {
 		t.Fatalf("config.Parse: %v", err)
 	}

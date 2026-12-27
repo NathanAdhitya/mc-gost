@@ -613,6 +613,41 @@ func TestShutdownIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestStartBindFailureLeavesErrorStatus(t *testing.T) {
+	settingsPath, logPath, _ := testPaths(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve listen port: %v", err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	seed := settings.Default()
+	seed.ListenPort = port
+	if err := seed.Save(settingsPath); err != nil {
+		t.Fatalf("seed settings: %v", err)
+	}
+	a, err := New(Options{
+		SettingsPath:      settingsPath,
+		LogPath:           logPath,
+		Version:           "test",
+		SkipDNSDiagnostic: true,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(a.Shutdown)
+	if err := a.Start(); err == nil {
+		t.Fatal("Start succeeded on an occupied port")
+	}
+	st := a.Status()
+	if st.State != "Error" {
+		t.Errorf("state = %q, want Error", st.State)
+	}
+	if st.LastError == "" {
+		t.Error("LastError is empty after failed bind")
+	}
+}
+
 func TestStartPauseResumeRebindShutdown(t *testing.T) {
 	settingsPath, logPath, _ := testPaths(t)
 	a, port := startTestAppOnFreePort(t, settingsPath, logPath, Options{SkipDNSDiagnostic: true})
