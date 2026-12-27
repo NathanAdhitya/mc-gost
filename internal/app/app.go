@@ -103,7 +103,7 @@ func New(opts Options) (*App, error) {
 	if loadErr != nil {
 		a.notice = fmt.Sprintf("settings reset: %v", loadErr)
 	}
-	loaded.Overrides = cloneOverrides(loaded.Overrides)
+	loaded.Overrides = loaded.Overrides.Clamp()
 	a.settings = loaded
 
 	a.policy = security.NewPolicy(func(format string, args ...any) {
@@ -123,29 +123,6 @@ func New(opts Options) (*App, error) {
 }
 
 func netJoin(port int) string { return fmt.Sprintf("127.0.0.1:%d", port) }
-
-// cloneOverrides clamps overrides and returns independent pointer fields.
-func cloneOverrides(ov config.Overrides) config.Overrides {
-	return config.ClampOverrides(ov)
-}
-
-func overridesEqual(a, b config.Overrides) bool {
-	eqInt := func(x, y *int) bool {
-		if x == nil || y == nil {
-			return x == nil && y == nil
-		}
-		return *x == *y
-	}
-	eqBool := func(x, y *bool) bool {
-		if x == nil || y == nil {
-			return x == nil && y == nil
-		}
-		return *x == *y
-	}
-	return eqInt(a.MTU, b.MTU) && eqInt(a.SndWnd, b.SndWnd) && eqInt(a.RcvWnd, b.RcvWnd) &&
-		eqInt(a.NoDelay, b.NoDelay) && eqInt(a.Interval, b.Interval) && eqInt(a.Resend, b.Resend) &&
-		eqInt(a.NC, b.NC) && eqInt(a.DSCP, b.DSCP) && eqBool(a.AckNoDelay, b.AckNoDelay)
-}
 
 // Start binds the listener and launches the startup diagnostic. A bind error
 // is returned but the app stays usable so the UI can offer a port change.
@@ -286,7 +263,7 @@ func (a *App) GetSettings() settings.Settings {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s := a.settings
-	s.Overrides = cloneOverrides(s.Overrides)
+	s.Overrides = s.Overrides.Clamp()
 	return s
 }
 
@@ -295,7 +272,7 @@ func (a *App) SaveSettings(in settings.Settings) error {
 	if in.ListenPort < 1 || in.ListenPort > 65535 {
 		return fmt.Errorf("listen port must be 1-65535")
 	}
-	in.Overrides = cloneOverrides(in.Overrides)
+	in.Overrides = in.Overrides.Clamp()
 	if in.LastHost != "" {
 		host, err := security.NormalizeDomain(in.LastHost)
 		if err != nil {
@@ -324,7 +301,7 @@ func (a *App) SaveSettings(in settings.Settings) error {
 	a.mu.Lock()
 	a.settings = in
 	a.mu.Unlock()
-	if !overridesEqual(in.Overrides, old.Overrides) {
+	if !in.Overrides.Equal(old.Overrides) {
 		a.discovery.SetOverrides(in.Overrides)
 		a.tunnels.Clear()
 	}
@@ -340,7 +317,7 @@ func (a *App) SetOverrides(ov config.Overrides) error {
 	a.mu.Lock()
 	s := a.settings
 	a.mu.Unlock()
-	s.Overrides = config.ClampOverrides(ov)
+	s.Overrides = ov.Clamp()
 	return a.SaveSettings(s)
 }
 

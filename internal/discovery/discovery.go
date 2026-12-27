@@ -168,7 +168,7 @@ func New(opts Options) *Discoverer {
 func (d *Discoverer) SetOverrides(ov config.Overrides) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.overrides = cloneOverrides(ov)
+	d.overrides = ov.Clone()
 	d.invalidateLocked()
 }
 
@@ -445,7 +445,7 @@ func cleanHTTPError(err error) error {
 func (d *Discoverer) overridesSnapshot() config.Overrides {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return cloneOverrides(d.overrides)
+	return d.overrides.Clone()
 }
 
 func (d *Discoverer) nextSeqLocked() uint64 {
@@ -497,46 +497,6 @@ func cloneConfig(c config.Config) config.Config {
 		c.Warnings = append([]string(nil), c.Warnings...)
 	}
 	return c
-}
-
-func cloneOverrides(ov config.Overrides) config.Overrides {
-	if ov.MTU != nil {
-		v := *ov.MTU
-		ov.MTU = &v
-	}
-	if ov.SndWnd != nil {
-		v := *ov.SndWnd
-		ov.SndWnd = &v
-	}
-	if ov.RcvWnd != nil {
-		v := *ov.RcvWnd
-		ov.RcvWnd = &v
-	}
-	if ov.NoDelay != nil {
-		v := *ov.NoDelay
-		ov.NoDelay = &v
-	}
-	if ov.Interval != nil {
-		v := *ov.Interval
-		ov.Interval = &v
-	}
-	if ov.Resend != nil {
-		v := *ov.Resend
-		ov.Resend = &v
-	}
-	if ov.NC != nil {
-		v := *ov.NC
-		ov.NC = &v
-	}
-	if ov.AckNoDelay != nil {
-		v := *ov.AckNoDelay
-		ov.AckNoDelay = &v
-	}
-	if ov.DSCP != nil {
-		v := *ov.DSCP
-		ov.DSCP = &v
-	}
-	return ov
 }
 
 // tokenBucket is a simple global DNS lookup rate limiter.

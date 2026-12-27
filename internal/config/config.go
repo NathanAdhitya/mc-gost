@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 
 	"mc-gost/internal/security"
@@ -200,59 +199,24 @@ func parse(body []byte, ov Overrides, policy *security.Policy) (Config, error) {
 	if c.Mode != "" {
 		applyMode(&c, c.Mode)
 	}
-	if w.MTU != nil {
-		if *w.MTU < 576 || *w.MTU > 1500 {
-			return Config{}, errors.New("config: mtu must be 576-1500")
+	for _, f := range overrideFields {
+		if f.isBool {
+			if raw := f.wireBool(&w); raw != nil {
+				*f.cfgBool(&c) = *raw
+			}
+			continue
 		}
-		c.MTU = *w.MTU
-	}
-	if w.SndWnd != nil {
-		if *w.SndWnd < 64 || *w.SndWnd > 2048 {
-			return Config{}, errors.New("config: sndwnd must be 64-2048")
+		raw := f.wireInt(&w)
+		if raw == nil {
+			continue
 		}
-		c.SndWnd = *w.SndWnd
-	}
-	if w.RcvWnd != nil {
-		if *w.RcvWnd < 64 || *w.RcvWnd > 2048 {
-			return Config{}, errors.New("config: rcvwnd must be 64-2048")
+		if err := f.validateServer(*raw); err != nil {
+			return Config{}, err
 		}
-		c.RcvWnd = *w.RcvWnd
-	}
-	if w.NoDelay != nil {
-		if *w.NoDelay != 0 && *w.NoDelay != 1 {
-			return Config{}, errors.New("config: nodelay must be 0 or 1")
-		}
-		c.NoDelay = *w.NoDelay
-	}
-	if w.Interval != nil {
-		if *w.Interval < 10 || *w.Interval > 100 {
-			return Config{}, errors.New("config: interval must be 10-100")
-		}
-		c.Interval = *w.Interval
-	}
-	if w.Resend != nil {
-		if *w.Resend < 0 || *w.Resend > 2 {
-			return Config{}, errors.New("config: resend must be 0-2")
-		}
-		c.Resend = *w.Resend
-	}
-	if w.NC != nil {
-		if *w.NC != 0 && *w.NC != 1 {
-			return Config{}, errors.New("config: nc must be 0 or 1")
-		}
-		c.NC = *w.NC
-	}
-	if w.AckNoDelay != nil {
-		c.AckNoDelay = *w.AckNoDelay
-	}
-	if w.DSCP != nil {
-		if *w.DSCP < 0 || *w.DSCP > 63 {
-			return Config{}, errors.New("config: dscp must be 0-63")
-		}
-		c.DSCP = *w.DSCP
+		*f.cfgInt(&c) = *raw
 	}
 
-	applyOverrides(&c, ov)
+	ov.Apply(&c)
 	if c.MTU < 1280 {
 		c.Warnings = append(c.Warnings, "MTU below 1280 may break some networks")
 	}
@@ -272,79 +236,10 @@ func applyMode(c *Config, mode string) {
 	}
 }
 
-func applyOverrides(c *Config, ov Overrides) {
-	if ov.MTU != nil {
-		c.MTU = clamp(*ov.MTU, 576, 1500)
-	}
-	if ov.SndWnd != nil {
-		c.SndWnd = clamp(*ov.SndWnd, 64, 2048)
-	}
-	if ov.RcvWnd != nil {
-		c.RcvWnd = clamp(*ov.RcvWnd, 64, 2048)
-	}
-	if ov.NoDelay != nil {
-		c.NoDelay = clamp(*ov.NoDelay, 0, 1)
-	}
-	if ov.Interval != nil {
-		c.Interval = clamp(*ov.Interval, 10, 100)
-	}
-	if ov.Resend != nil {
-		c.Resend = clamp(*ov.Resend, 0, 2)
-	}
-	if ov.NC != nil {
-		c.NC = clamp(*ov.NC, 0, 1)
-	}
-	if ov.AckNoDelay != nil {
-		c.AckNoDelay = *ov.AckNoDelay
-	}
-	if ov.DSCP != nil {
-		c.DSCP = clamp(*ov.DSCP, 0, 63)
-	}
-}
-
 // ClampOverrides returns overrides with every set value inside its safe range.
 // Unset fields stay nil.
 func ClampOverrides(ov Overrides) Overrides {
-	out := ov
-	if ov.MTU != nil {
-		v := clamp(*ov.MTU, 576, 1500)
-		out.MTU = &v
-	}
-	if ov.SndWnd != nil {
-		v := clamp(*ov.SndWnd, 64, 2048)
-		out.SndWnd = &v
-	}
-	if ov.RcvWnd != nil {
-		v := clamp(*ov.RcvWnd, 64, 2048)
-		out.RcvWnd = &v
-	}
-	if ov.NoDelay != nil {
-		v := clamp(*ov.NoDelay, 0, 1)
-		out.NoDelay = &v
-	}
-	if ov.Interval != nil {
-		v := clamp(*ov.Interval, 10, 100)
-		out.Interval = &v
-	}
-	if ov.Resend != nil {
-		v := clamp(*ov.Resend, 0, 2)
-		out.Resend = &v
-	}
-	if ov.NC != nil {
-		v := clamp(*ov.NC, 0, 1)
-		out.NC = &v
-	}
-	if ov.DSCP != nil {
-		v := clamp(*ov.DSCP, 0, 63)
-		out.DSCP = &v
-	}
-	if ov.AckNoDelay != nil {
-		v := *ov.AckNoDelay
-		out.AckNoDelay = &v
-	} else {
-		out.AckNoDelay = nil
-	}
-	return out
+	return ov.Clamp()
 }
 
 func clamp(v, lo, hi int) int {
@@ -395,21 +290,19 @@ var allowedMode = map[string]bool{
 // Fingerprint identifies an effective config, including the secret. It is
 // used only as a cache key and is never logged.
 func (c Config) Fingerprint() string {
-	var b strings.Builder
-	for _, v := range []string{
-		c.Host, strconv.Itoa(c.Port), c.Crypt, c.Key,
-		strconv.Itoa(c.DataShard), strconv.Itoa(c.ParityShard),
-		strconv.FormatBool(c.NoComp), strconv.Itoa(c.SmuxVer), c.Mode,
-		strconv.Itoa(c.MTU), strconv.Itoa(c.SndWnd), strconv.Itoa(c.RcvWnd),
-		strconv.Itoa(c.NoDelay), strconv.Itoa(c.Interval), strconv.Itoa(c.Resend),
-		strconv.Itoa(c.NC), strconv.FormatBool(c.AckNoDelay), strconv.Itoa(c.DSCP),
-	} {
-		b.WriteString(strconv.Itoa(len(v)))
-		b.WriteByte(':')
-		b.WriteString(v)
-	}
-	sum := sha256.Sum256([]byte(b.String()))
+	// json.Marshal is deterministic for a struct with fixed field order.
+	// Warnings is excluded by its json:"-" tag. Config holds only primitive
+	// fields, so Marshal cannot fail.
+	data, _ := json.Marshal(c)
+	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// kcpFlatKeys is the ordered list of flat keys GOST overwrites after loading
+// kcp.config. Each flat key mirrors the same-named nested config entry.
+var kcpFlatKeys = [...]string{
+	"key", "crypt", "mode", "keepalive", "interval", "mtu", "rcvwnd",
+	"sndwnd", "smuxver", "smuxbuf", "streambuf", "nocomp",
 }
 
 // Metadata returns the two agreeing KCP metadata layers. GOST overwrites
@@ -438,21 +331,11 @@ func (c Config) Metadata() map[string]any {
 		"streambuf":   1 << 19,
 		"keepalive":   10,
 	}
-	return map[string]any{
-		"kcp.config":    config,
-		"kcp.key":       c.Key,
-		"kcp.crypt":     c.Crypt,
-		"kcp.mode":      "",
-		"kcp.keepalive": 10,
-		"kcp.interval":  c.Interval,
-		"kcp.mtu":       c.MTU,
-		"kcp.rcvwnd":    c.RcvWnd,
-		"kcp.sndwnd":    c.SndWnd,
-		"kcp.smuxver":   c.SmuxVer,
-		"kcp.smuxbuf":   1 << 20,
-		"kcp.streambuf": 1 << 19,
-		"kcp.nocomp":    c.NoComp,
+	md := map[string]any{"kcp.config": config}
+	for _, key := range kcpFlatKeys {
+		md["kcp."+key] = config[key]
 	}
+	return md
 }
 
 // RedactedKey masks the key for UI display.
