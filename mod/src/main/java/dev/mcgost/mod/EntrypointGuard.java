@@ -1,5 +1,9 @@
 package dev.mcgost.mod;
 
+import dev.mcgost.mod.logging.ModLog;
+import dev.mcgost.mod.logging.ModLogs;
+import dev.mcgost.mod.logging.StderrLog;
+
 /**
  * Guard for mod-loader callbacks. Any Throwable is caught and logged, with a
  * stderr fallback if logging fails, so an error can never escape into Minecraft
@@ -20,13 +24,7 @@ public final class EntrypointGuard {
 
     /** Acquires the default SLF4J logger inside the guard, then runs the action. */
     public static void run(ThrowingAction action) {
-        ModLog log = null;
-        try {
-            log = ModLogs.slf4j();
-            action.run();
-        } catch (Throwable t) {
-            report(log, t);
-        }
+        run(ModLogs::slf4j, action);
     }
 
     /** Acquires the logger through a supplier inside the guard, then runs the action. */

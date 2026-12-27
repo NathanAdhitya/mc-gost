@@ -1,5 +1,7 @@
 package dev.mcgost.mod;
 
+import dev.mcgost.mod.logging.ModLog;
+import dev.mcgost.mod.testing.TestLog;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;

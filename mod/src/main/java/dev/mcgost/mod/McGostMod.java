@@ -1,5 +1,9 @@
 package dev.mcgost.mod;
 
+import dev.mcgost.mod.launch.LaunchController;
+import dev.mcgost.mod.logging.ModLog;
+import dev.mcgost.mod.logging.ModLogs;
+import dev.mcgost.mod.logging.StderrLog;
 import java.nio.file.Path;
 
 /** Shared Minecraft-free mod entrypoint called by both loader wrappers. */
