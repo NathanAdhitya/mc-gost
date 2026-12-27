@@ -106,6 +106,20 @@ security code.
      and on JVM shutdown closes stdin first, waits a bounded time, then calls
      `destroy()`/`destroyForcibly()`.
 
+9. **Desktop-only developer mode:**
+   - Only the desktop GUI exposes developer mode. Headless has no flag, setting,
+     or environment path for it.
+   - It is off by default, session-only (never persisted), and enabled through
+     the UI with a hard-coded password in the desktop-only source. The password
+     is public and is not a security boundary.
+   - While active, config URL policy (HTTPS, port 443, same-site, userinfo,
+     fragment, IP-literal host), TLS certificate verification, and public
+     endpoint/host checks log a warning and continue instead of stopping.
+   - Structural input validation, redirect limits, timeouts, size limits,
+     strict JSON parsing, KCP metadata requirements, and connection limits
+     remain enforced. Disabling developer mode or restarting clears caches and
+     restores the normal protections.
+
 ## Dependencies and versions
 
 Use these exact major/minor lines unless a deliberate upgrade is made:

@@ -6,6 +6,7 @@ package security
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -74,9 +75,16 @@ func NormalizeHost(raw string) (string, error) {
 	return h.Name, err
 }
 
-// NormalizeDomain validates and normalizes a DNS hostname. It does not accept
-// NUL, query, TCPShield, or "id@host" decorations.
+// NormalizeDomain validates and normalizes a public DNS hostname. It does not
+// accept NUL, query, TCPShield, or "id@host" decorations.
 func NormalizeDomain(raw string) (string, error) {
+	return normalizeDomain(raw, true)
+}
+
+// normalizeDomain validates and normalizes raw. When requirePublic is false,
+// localhost and names without a public suffix are accepted for developer mode,
+// but the structural DNS-name checks still apply.
+func normalizeDomain(raw string, requirePublic bool) (string, error) {
 	host := raw
 	if host == "" {
 		return "", errors.New("empty hostname")
@@ -106,7 +114,7 @@ func NormalizeDomain(raw string) (string, error) {
 	if isNumericHost(ascii) {
 		return "", errors.New("IP literals are not allowed")
 	}
-	if err := validateDNSName(ascii); err != nil {
+	if err := validateDNSName(ascii, requirePublic); err != nil {
 		return "", err
 	}
 	return ascii, nil
@@ -124,15 +132,12 @@ func isNumericHost(name string) bool {
 	return true
 }
 
-func validateDNSName(name string) error {
+func validateDNSName(name string, requirePublic bool) error {
 	if name == "" {
 		return errors.New("empty hostname")
 	}
 	if len(name) > 253 {
 		return errors.New("hostname longer than 253 characters")
-	}
-	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
-		return errors.New("localhost is not a public hostname")
 	}
 	labels := strings.Split(name, ".")
 	for _, label := range labels {
@@ -153,10 +158,56 @@ func validateDNSName(name string) error {
 			return fmt.Errorf("hostname label %q starts or ends with a hyphen", label)
 		}
 	}
+	if !requirePublic {
+		return nil
+	}
+	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
+		return errors.New("localhost is not a public hostname")
+	}
 	if _, err := publicsuffix.EffectiveTLDPlusOne(name); err != nil {
 		return fmt.Errorf("hostname has no registrable domain: %w", err)
 	}
 	return nil
+}
+
+// isPublicName reports whether name satisfies the public-hostname policy.
+func isPublicName(name string) bool {
+	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
+		return false
+	}
+	_, err := publicsuffix.EffectiveTLDPlusOne(name)
+	return err == nil
+}
+
+// NormalizeEndpointHost validates a config or tunnel endpoint host. Without
+// developer mode it accepts only a public IP literal or public DNS name. In
+// developer mode private IPs, localhost, and internal DNS names are accepted
+// with a warning.
+func NormalizeEndpointHost(raw string, policy *Policy) (string, error) {
+	trimmed := strings.Trim(raw, "[]")
+	if ip, err := netip.ParseAddr(trimmed); err == nil {
+		if !IsPublicIP(ip) {
+			if !policy.allowedUnsafe("allowing non-public endpoint IP %s", ip) {
+				return "", errors.New("IP literal must be public")
+			}
+			return ip.String(), nil
+		}
+		if policy.DeveloperMode() {
+			policy.Warnf("allowing endpoint IP literal %s", ip)
+		}
+		return ip.String(), nil
+	}
+	if policy.DeveloperMode() {
+		host, err := normalizeDomain(raw, false)
+		if err != nil {
+			return "", err
+		}
+		if !isPublicName(host) {
+			policy.Warnf("allowing non-public endpoint hostname %q", host)
+		}
+		return host, nil
+	}
+	return NormalizeDomain(raw)
 }
 
 // SameSite reports whether two normalized hostnames share a registrable
@@ -174,9 +225,19 @@ func SameSite(a, b string) bool {
 	return strings.EqualFold(ea, eb)
 }
 
-// ValidateConfigURL enforces the config URL policy. handshakeHost must already
-// be normalized. Every redirect hop is validated with the same function.
+// ValidateConfigURL enforces the strict config URL policy. handshakeHost must
+// already be normalized. Every redirect hop is validated with the same
+// function.
 func ValidateConfigURL(raw, handshakeHost string) (*url.URL, error) {
+	return ValidateConfigURLWithPolicy(raw, handshakeHost, nil)
+}
+
+// ValidateConfigURLWithPolicy enforces the config URL policy using policy.
+// Without developer mode it is identical to ValidateConfigURL. In developer
+// mode scheme, port, host-scope, userinfo, and fragment deviations are logged
+// as warnings and allowed; malformed URLs and resource bounds still fail.
+func ValidateConfigURLWithPolicy(raw, handshakeHost string, policy *Policy) (*url.URL, error) {
+	dev := policy.DeveloperMode()
 	if len(raw) > 2048 {
 		return nil, errors.New("config URL longer than 2048 characters")
 	}
@@ -187,33 +248,84 @@ func ValidateConfigURL(raw, handshakeHost string) (*url.URL, error) {
 	if !u.IsAbs() || u.Opaque != "" {
 		return nil, errors.New("config URL must be absolute")
 	}
-	if u.Scheme != "https" {
-		return nil, errors.New("config URL must use https")
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+	case "http":
+		if !dev {
+			return nil, errors.New("config URL must use https")
+		}
+		policy.Warnf("allowing non-HTTPS config URL")
+	default:
+		return nil, errors.New("config URL must use http or https")
 	}
 	if u.User != nil {
-		return nil, errors.New("config URL must not contain userinfo")
+		if !dev {
+			return nil, errors.New("config URL must not contain userinfo")
+		}
+		policy.Warnf("allowing config URL with userinfo")
 	}
-	if u.Fragment != "" {
-		return nil, errors.New("config URL must not contain a fragment")
-	}
-	if strings.Contains(u.RawQuery, "#") {
-		return nil, errors.New("config URL must not contain a fragment")
+	if u.Fragment != "" || strings.Contains(u.RawQuery, "#") {
+		if !dev {
+			return nil, errors.New("config URL must not contain a fragment")
+		}
+		policy.Warnf("allowing config URL with a fragment")
 	}
 	if u.Host == "" || strings.Contains(u.Host, "%") {
 		return nil, errors.New("config URL has an invalid host")
 	}
-	if port := u.Port(); port != "" && port != "443" {
-		return nil, errors.New("config URL must use port 443")
+	port := u.Port()
+	if port != "" && port != "443" {
+		portNum, err := strconv.Atoi(port)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return nil, errors.New("config URL has an invalid port")
+		}
+		if !dev {
+			return nil, errors.New("config URL must use port 443")
+		}
+		policy.Warnf("allowing config URL on port %d", portNum)
 	}
-	host, err := NormalizeDomain(u.Hostname())
-	if err != nil {
-		return nil, fmt.Errorf("config URL host: %w", err)
+
+	hostRaw := u.Hostname()
+	var host string
+	if ip, err := netip.ParseAddr(strings.Trim(hostRaw, "[]")); err == nil {
+		if !dev {
+			return nil, errors.New("config URL host: IP literals are not allowed")
+		}
+		policy.Warnf("allowing IP-literal config host %s", ip)
+		if !IsPublicIP(ip) {
+			policy.Warnf("allowing non-public config host IP %s", ip)
+		}
+		policy.Warnf("skipping same-site check for config host IP %s", ip)
+		host = ip.String()
+	} else {
+		if dev {
+			host, err = normalizeDomain(hostRaw, false)
+		} else {
+			host, err = NormalizeDomain(hostRaw)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("config URL host: %w", err)
+		}
+		if !SameSite(host, handshakeHost) {
+			if !dev {
+				return nil, fmt.Errorf("config host %q is not on the same domain as %q", host, handshakeHost)
+			}
+			policy.Warnf("allowing config host %q outside handshake domain %q", host, handshakeHost)
+		}
+		if dev && !isPublicName(host) {
+			policy.Warnf("allowing non-public config hostname %q", host)
+		}
 	}
-	if !SameSite(host, handshakeHost) {
-		return nil, fmt.Errorf("config host %q is not on the same domain as %q", host, handshakeHost)
+
+	if port != "" && port != "443" {
+		u.Host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		u.Host = "[" + host + "]"
+	} else {
+		u.Host = host
 	}
-	u.Host = host
-	u.Scheme = "https"
+	u.Scheme = scheme
 	u.Fragment = ""
 	return u, nil
 }

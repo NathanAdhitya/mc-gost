@@ -67,6 +67,15 @@ func (s *Service) Retry() error { return s.app.Retry() }
 // DismissDNSWarning persists the DNS warning dismissal.
 func (s *Service) DismissDNSWarning() error { return s.app.DismissDNSWarning() }
 
+// EnableDeveloperMode enables the GUI-only developer mode after checking the
+// hard-coded developer password. Developer mode is not persisted.
+func (s *Service) EnableDeveloperMode(password string) error {
+	return s.app.EnableDeveloperMode(password)
+}
+
+// DisableDeveloperMode restores normal security protections.
+func (s *Service) DisableDeveloperMode() { s.app.DisableDeveloperMode() }
+
 // LogDir returns the directory containing the log file.
 func (s *Service) LogDir() string { return s.app.OpenLogDir() }
 

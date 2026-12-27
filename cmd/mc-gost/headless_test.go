@@ -77,6 +77,12 @@ func TestParseHeadlessArgsDefaults(t *testing.T) {
 	}
 }
 
+func TestParseHeadlessArgsRejectsDeveloperMode(t *testing.T) {
+	if _, err := parseHeadlessArgs([]string{"--developer-mode"}); err == nil {
+		t.Fatal("headless accepted a developer-mode flag")
+	}
+}
+
 func TestParseHeadlessArgsValues(t *testing.T) {
 	opts, err := parseHeadlessArgs([]string{
 		"--listen-port=12345",

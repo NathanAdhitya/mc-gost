@@ -45,6 +45,7 @@ type Status struct {
 	DNSWarningDismissed bool   `json:"dnsWarningDismissed"`
 	Notice              string `json:"notice"`
 	Version             string `json:"version"`
+	DeveloperMode       bool   `json:"developerMode"`
 }
 
 // Stats is the combined local statistics snapshot for the UI. It is collected
@@ -66,6 +67,7 @@ type App struct {
 	discovery    *discovery.Discoverer
 	tunnels      *gosttunnel.Manager
 	proxy        *proxy.Server
+	policy       *security.Policy
 
 	dnsWarning string
 	notice     string
@@ -104,9 +106,12 @@ func New(opts Options) (*App, error) {
 	loaded.Overrides = cloneOverrides(loaded.Overrides)
 	a.settings = loaded
 
-	a.discovery = discovery.New(discovery.Options{})
+	a.policy = security.NewPolicy(func(format string, args ...any) {
+		a.log.Warnf(format, args...)
+	})
+	a.discovery = discovery.New(discovery.Options{Policy: a.policy})
 	a.discovery.SetOverrides(loaded.Overrides)
-	a.tunnels = gosttunnel.New(gosttunnel.Options{Logger: a.log})
+	a.tunnels = gosttunnel.New(gosttunnel.Options{Logger: a.log, Policy: a.policy})
 	a.proxy = proxy.New(proxy.Options{
 		ListenAddr: netJoin(a.settings.ListenPort),
 		Logger:     a.log,
@@ -246,6 +251,7 @@ func (a *App) Status() Status {
 		DNSWarningDismissed: a.settings.DNSWarningDismissed,
 		Notice:              a.notice,
 		Version:             a.opts.Version,
+		DeveloperMode:       a.policy.DeveloperMode(),
 	}
 	if a.startErr != nil && st.State == "Starting" {
 		st.State = "Error"

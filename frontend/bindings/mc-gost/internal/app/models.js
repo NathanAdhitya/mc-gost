@@ -174,6 +174,13 @@ export class Status {
              */
             this["version"] = "";
         }
+        if (!("developerMode" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["developerMode"] = false;
+        }
 
         Object.assign(this, $$source);
     }

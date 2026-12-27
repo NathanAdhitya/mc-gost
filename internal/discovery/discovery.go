@@ -73,6 +73,9 @@ type Options struct {
 	RatePerSecond float64
 	// Now is the cache clock. nil means time.Now.
 	Now func() time.Time
+	// Policy may enable GUI developer mode. nil enforces all URL and public-IP
+	// protections.
+	Policy *security.Policy
 }
 
 // Discoverer resolves, fetches, validates, and caches configs per normalized
@@ -85,6 +88,7 @@ type Discoverer struct {
 	negativeTTL time.Duration
 	maxEntries  int
 	now         func() time.Time
+	policy      *security.Policy
 	limiter     *tokenBucket
 
 	mu         sync.Mutex
@@ -127,6 +131,7 @@ func New(opts Options) *Discoverer {
 		negativeTTL: opts.NegativeTTL,
 		maxEntries:  opts.MaxEntries,
 		now:         opts.Now,
+		policy:      opts.Policy,
 		positive:    make(map[string]*positiveEntry),
 		negative:    make(map[string]*negativeEntry),
 		flights:     make(map[string]*flight),
@@ -135,7 +140,7 @@ func New(opts Options) *Discoverer {
 		d.resolver = net.DefaultResolver
 	}
 	if d.dial == nil {
-		dialer := &security.Dialer{Label: "config host"}
+		dialer := &security.Dialer{Label: "config host", Policy: d.policy}
 		d.dial = dialer.DialContext
 	}
 	if d.positiveTTL <= 0 {
@@ -294,7 +299,7 @@ func (d *Discoverer) fetch(ctx context.Context, host, fallback string) (config.C
 	if err != nil {
 		return config.Config{}, err
 	}
-	u, err := security.ValidateConfigURL(raw, host)
+	u, err := security.ValidateConfigURLWithPolicy(raw, host, d.policy)
 	if err != nil {
 		return config.Config{}, fmt.Errorf("config URL for %q rejected: %w", host, err)
 	}
@@ -372,7 +377,7 @@ func (d *Discoverer) fetchConfig(ctx context.Context, host string, u *url.URL, o
 		return config.Config{}, fmt.Errorf("config fetch for %q: body exceeds %d bytes", host, config.MaxBody)
 	}
 
-	cfg, err := config.ParseWithOverrides(body, ov)
+	cfg, err := config.ParseWithOverridesAndPolicy(body, ov, d.policy)
 	if err != nil {
 		return config.Config{}, fmt.Errorf("config for %q: %w", host, err)
 	}
@@ -380,12 +385,16 @@ func (d *Discoverer) fetchConfig(ctx context.Context, host string, u *url.URL, o
 }
 
 func (d *Discoverer) newHTTPClient(host string) *http.Client {
+	insecureTLS := d.policy.DeveloperMode()
+	if insecureTLS {
+		d.policy.Warnf("disabling TLS certificate verification for config fetches")
+	}
 	transport := &http.Transport{
 		// Never use environment proxies for the config fetch.
 		Proxy:                  nil,
 		DialContext:            d.dial,
 		DisableCompression:     true,
-		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: d.roots},
+		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: d.roots, InsecureSkipVerify: insecureTLS}, //nolint:gosec // explicit GUI developer mode
 		TLSHandshakeTimeout:    tlsHandshakeTimeout,
 		ResponseHeaderTimeout:  responseHeaderTimeout,
 		MaxResponseHeaderBytes: maxHeaderBytes,
@@ -399,7 +408,7 @@ func (d *Discoverer) newHTTPClient(host string) *http.Client {
 			if len(via) > maxRedirects {
 				return fmt.Errorf("too many redirects (max %d) for %q", maxRedirects, host)
 			}
-			next, err := security.ValidateConfigURL(req.URL.String(), host)
+			next, err := security.ValidateConfigURLWithPolicy(req.URL.String(), host, d.policy)
 			if err != nil {
 				return fmt.Errorf("redirect for %q rejected: %w", host, err)
 			}

@@ -1093,6 +1093,30 @@ operator's responsibility.
   `destroyForcibly()`. If the JVM dies abruptly, the OS closes the pipe and the
   child exits through its stdin watcher.
 
+### 11.9 Desktop-only developer mode
+
+The desktop GUI has an opt-in, session-only developer mode for local
+development. Headless has no flag or configuration for it.
+
+- Off by default; never written to settings. Restarting restores protections.
+- Enabled from the UI by entering a hard-coded password stored only in the
+  desktop application package. The password is public and is not a security
+  boundary; it only guards against accidental activation.
+- While active, the following policy checks log a developer-mode warning and
+  continue instead of blocking: config URL HTTPS/443/same-site/userinfo/
+  fragment/IP-host rules, TLS certificate verification, non-public tunnel
+  endpoint hosts and IP literals, and non-public resolved addresses during
+  config or tunnel dialing.
+- Structural validation remains fail-closed: malformed URLs or JSON, unknown
+  config fields, invalid ranges, unsupported URL schemes, redirect limits,
+  fetch/dial timeouts, size caps, KCP metadata requirements, and connection
+  limits remain enforced.
+- The UI shows a persistent warning banner while active. Disabling it or
+  restarting clears discovery and tunnel caches so strict policy applies to
+  subsequent work. In-flight connections may finish under the old policy.
+- Violations are logged as `developer mode:` warnings and remain visible in the
+  desktop log.
+
 ---
 
 ## 12. Interfaces

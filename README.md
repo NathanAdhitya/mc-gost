@@ -50,6 +50,13 @@ reason and does nothing else for that session.
    running; closing the window quits it.
 3. Configure overrides and the listen port in the desktop UI. Desktop settings
    live in the desktop settings file and are independent of the mod.
+4. The desktop UI has an optional, session-only **Developer mode** for local
+   development. It is disabled by default, asks for the hard-coded developer
+   password from the source, and shows a warning banner while active. It relaxes
+   config URL, TLS, and public-endpoint protections so violations are logged as
+   warnings instead of stopping work; malformed input, size/time bounds, and
+   strict config validation remain enforced. Restarting or disabling it restores
+   normal protections. Headless has no developer mode.
 
 ### Quick Start - headless CLI (manual)
 

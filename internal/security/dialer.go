@@ -103,6 +103,9 @@ type Dialer struct {
 	Timeout time.Duration
 	// Label names the endpoint in diagnostics, for example "config host".
 	Label string
+	// Policy may enable developer mode. nil enforces the strict public-IP
+	// policy.
+	Policy *Policy
 }
 
 func (d *Dialer) timeout() time.Duration {
@@ -152,16 +155,23 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		return nil, fmt.Errorf("%s %q resolved to no addresses", d.label(), host)
 	}
 
-	var public []netip.Addr
+	dev := d.Policy.DeveloperMode()
+	var allowed []netip.Addr
 	var rejected []netip.Addr
 	for _, ip := range addrs {
+		ip = ip.Unmap()
 		if IsPublicIP(ip) {
-			public = append(public, ip.Unmap())
-		} else {
-			rejected = append(rejected, ip)
+			allowed = append(allowed, ip)
+			continue
 		}
+		if dev {
+			d.Policy.Warnf("allowing non-public address %s for %s %q", ip, d.label(), host)
+			allowed = append(allowed, ip)
+			continue
+		}
+		rejected = append(rejected, ip)
 	}
-	if len(public) == 0 {
+	if len(allowed) == 0 {
 		loopbackOnly := true
 		for _, ip := range rejected {
 			if !ip.Unmap().IsLoopback() {
@@ -178,7 +188,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 	}
 
 	var lastErr error
-	for _, ip := range public {
+	for _, ip := range allowed {
 		switch network {
 		case "udp", "udp4", "udp6":
 			conn, err := net.DialUDP(network, nil, &net.UDPAddr{IP: ip.AsSlice(), Port: portNum, Zone: ip.Zone()})

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"strconv"
 	"strings"
 
@@ -84,16 +83,23 @@ type wire struct {
 // Parse strictly decodes and validates a server config. Unknown fields,
 // trailing data, wrong types, and out-of-range server values fail closed.
 func Parse(body []byte) (Config, error) {
-	return parse(body, Overrides{})
+	return parse(body, Overrides{}, nil)
 }
 
 // ParseWithOverrides parses and applies user overrides. Server values are
 // validated strictly; override values are clamped.
 func ParseWithOverrides(body []byte, ov Overrides) (Config, error) {
-	return parse(body, ov)
+	return parse(body, ov, nil)
 }
 
-func parse(body []byte, ov Overrides) (Config, error) {
+// ParseWithOverridesAndPolicy parses and applies user overrides using policy.
+// Without developer mode it is identical to ParseWithOverrides. In developer
+// mode a non-public tunnel endpoint is accepted with a warning.
+func ParseWithOverridesAndPolicy(body []byte, ov Overrides, policy *security.Policy) (Config, error) {
+	return parse(body, ov, policy)
+}
+
+func parse(body []byte, ov Overrides, policy *security.Policy) (Config, error) {
 	if len(body) > MaxBody {
 		return Config{}, fmt.Errorf("config body larger than %d bytes", MaxBody)
 	}
@@ -134,7 +140,7 @@ func parse(body []byte, ov Overrides) (Config, error) {
 	if w.Host == nil {
 		return Config{}, errors.New("config: host is required")
 	}
-	host, err := EndpointHost(*w.Host)
+	host, err := EndpointHostWithPolicy(*w.Host, policy)
 	if err != nil {
 		return Config{}, fmt.Errorf("config: host: %w", err)
 	}
@@ -367,17 +373,13 @@ func checkFEC(data, parity int) error {
 // EndpointHost accepts a DNS name or a public IP literal. DNS answers are
 // filtered again at dial time.
 func EndpointHost(raw string) (string, error) {
-	if ip, err := netip.ParseAddr(strings.Trim(raw, "[]")); err == nil {
-		if !security.IsPublicIP(ip) {
-			return "", errors.New("IP literal must be public")
-		}
-		return ip.String(), nil
-	}
-	host, err := security.NormalizeDomain(raw)
-	if err != nil {
-		return "", err
-	}
-	return host, nil
+	return EndpointHostWithPolicy(raw, nil)
+}
+
+// EndpointHostWithPolicy validates a tunnel endpoint using policy. Developer
+// mode permits non-public hosts and logs a warning.
+func EndpointHostWithPolicy(raw string, policy *security.Policy) (string, error) {
+	return security.NormalizeEndpointHost(raw, policy)
 }
 
 var allowedCrypt = map[string]bool{

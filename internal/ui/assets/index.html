@@ -24,6 +24,9 @@
     <span id="dns-warning-text"></span>
     <button id="dns-dismiss" class="small">Dismiss</button>
   </div>
+  <div id="dev-warning" class="banner dev hidden">
+    <span>Developer mode is active. Security protections are disabled and violations are only logged as warnings. Restart mc-gost or disable developer mode to restore protections.</span>
+  </div>
 
   <section class="grid status">
     <div><label>Listening</label><strong id="listening">—</strong></div>
@@ -196,6 +199,23 @@
       <button id="save-settings" class="primary">Save</button>
     </div>
     <p id="settings-msg" class="muted"></p>
+  </section>
+
+  <section>
+    <h2>Developer mode</h2>
+    <p class="muted">GUI-only, session-only escape hatch for local development. While active, config URL, TLS, hostname-scope, and public-IP protections warn and continue instead of stopping the action. The developer password is hard-coded in the application source; this is not a security boundary.</p>
+    <div id="dev-enable-panel">
+      <label for="dev-password">Developer password</label>
+      <div class="actions">
+        <input id="dev-password" type="password" autocomplete="off" placeholder="Password">
+        <button id="dev-enable">Enable developer mode</button>
+      </div>
+    </div>
+    <div id="dev-active-panel" class="actions hidden">
+      <strong>Developer mode is enabled for this session.</strong>
+      <button id="dev-disable">Disable developer mode</button>
+    </div>
+    <p id="dev-msg" class="muted"></p>
   </section>
 
   <section>

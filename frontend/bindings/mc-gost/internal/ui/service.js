@@ -36,11 +36,29 @@ export function ClearLogs() {
 }
 
 /**
+ * DisableDeveloperMode restores normal security protections.
+ * @returns {$CancellablePromise<void>}
+ */
+export function DisableDeveloperMode() {
+    return $Call.ByID(856762078);
+}
+
+/**
  * DismissDNSWarning persists the DNS warning dismissal.
  * @returns {$CancellablePromise<void>}
  */
 export function DismissDNSWarning() {
     return $Call.ByID(2200335360);
+}
+
+/**
+ * EnableDeveloperMode enables the GUI-only developer mode after checking the
+ * hard-coded developer password. Developer mode is not persisted.
+ * @param {string} password
+ * @returns {$CancellablePromise<void>}
+ */
+export function EnableDeveloperMode(password) {
+    return $Call.ByID(3988975753, password);
 }
 
 /**

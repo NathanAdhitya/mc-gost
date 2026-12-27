@@ -46,6 +46,10 @@ async function refreshStatus() {
     } else {
       warning.classList.add("hidden");
     }
+    const devActive = !!st.developerMode;
+    $("dev-warning").classList.toggle("hidden", !devActive);
+    $("dev-enable-panel").classList.toggle("hidden", devActive);
+    $("dev-active-panel").classList.toggle("hidden", !devActive);
   } catch (err) {
     console.error("status", err);
   }
@@ -435,6 +439,35 @@ $("preset-lossy").onclick = () => applyPreset("lossy");
 $("preset-lowlatency").onclick = () => applyPreset("lowlatency");
 
 $("open-log").onclick = () => Service.OpenLogFolder().catch((e) => showError("open log folder", e));
+
+$("dev-enable").onclick = async () => {
+  const password = $("dev-password").value;
+  const msg = $("dev-msg");
+  if (!password) {
+    msg.textContent = "Enter the developer password.";
+    return;
+  }
+  try {
+    await Service.EnableDeveloperMode(password);
+    msg.textContent = "Developer mode enabled for this session.";
+    await refreshStatus();
+  } catch (err) {
+    msg.textContent = err && err.message ? err.message : String(err);
+  } finally {
+    $("dev-password").value = "";
+  }
+};
+
+$("dev-disable").onclick = async () => {
+  const msg = $("dev-msg");
+  try {
+    await Service.DisableDeveloperMode();
+    msg.textContent = "Developer mode disabled; normal protections restored.";
+    await refreshStatus();
+  } catch (err) {
+    msg.textContent = err && err.message ? err.message : String(err);
+  }
+};
 
 $("doctor-run").onclick = async () => {  const domain = $("doctor-domain").value.trim();
   if (!domain) return;

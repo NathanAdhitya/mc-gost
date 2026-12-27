@@ -1,8 +1,11 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	"mc-gost/internal/security"
 )
 
 func validJSON(extra string) string {
@@ -112,6 +115,28 @@ func TestParseRejects(t *testing.T) {
 				t.Fatalf("accepted invalid config: %s", body)
 			}
 		})
+	}
+}
+
+func TestParseDeveloperModePrivateEndpoint(t *testing.T) {
+	body := `{"version":1,"host":"127.0.0.1","port":8443,"crypt":"aes","key":"0123456789abcdef"}`
+	if _, err := ParseWithOverridesAndPolicy([]byte(body), Overrides{}, nil); err == nil {
+		t.Fatal("strict parse accepted a loopback tunnel endpoint")
+	}
+	var warning string
+	p := security.NewPolicy(func(format string, args ...any) {
+		warning = fmt.Sprintf(format, args...)
+	})
+	p.SetDeveloperMode(true)
+	cfg, err := ParseWithOverridesAndPolicy([]byte(body), Overrides{}, p)
+	if err != nil {
+		t.Fatalf("developer parse rejected loopback endpoint: %v", err)
+	}
+	if cfg.Host != "127.0.0.1" {
+		t.Fatalf("host = %q", cfg.Host)
+	}
+	if !strings.Contains(warning, "developer mode:") {
+		t.Fatalf("warning = %q", warning)
 	}
 }
 

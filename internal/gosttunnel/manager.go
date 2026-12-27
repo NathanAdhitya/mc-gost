@@ -55,6 +55,9 @@ type Options struct {
 	// BaseDial replaces the public-IP UDP dialer. It exists for E2E tests
 	// that run the GOST fixture on loopback. Production leaves it nil.
 	BaseDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// Policy may enable GUI developer mode. nil enforces the strict public-IP
+	// policy for the tunnel endpoint.
+	Policy *security.Policy
 }
 
 type health int
@@ -174,6 +177,7 @@ func New(opts Options) *Manager {
 				Inner: &security.Dialer{
 					Label:   "tunnel endpoint",
 					Timeout: m.dialTimeout,
+					Policy:  opts.Policy,
 				},
 				Endpoint: endpoint,
 			})

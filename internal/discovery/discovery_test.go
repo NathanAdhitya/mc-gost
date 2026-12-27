@@ -187,6 +187,39 @@ func testOptions(r TXTResolver, env *testEnv) Options {
 	}
 }
 
+func TestDeveloperModeFetchesOverHTTPFromLoopback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(writeTestConfig))
+	defer server.Close()
+
+	r := newFakeResolver()
+	r.set("play.example.com", "gost="+server.URL+"/config.json;")
+	if _, err := New(Options{Resolver: r, RatePerSecond: 1_000_000}).Get(context.Background(), "play.example.com", ""); err == nil {
+		t.Fatal("strict discovery accepted an HTTP loopback config URL")
+	}
+
+	var warnings []string
+	var mu sync.Mutex
+	p := security.NewPolicy(func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	})
+	p.SetDeveloperMode(true)
+	d := New(Options{Resolver: r, Policy: p, RatePerSecond: 1_000_000})
+	cfg, err := d.Get(context.Background(), "play.example.com", "")
+	if err != nil {
+		t.Fatalf("developer discovery: %v", err)
+	}
+	if cfg.Key != "0123456789abcdef" {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(warnings) == 0 {
+		t.Fatal("developer discovery produced no warnings")
+	}
+}
+
 func TestGetFetchesOverTLS(t *testing.T) {
 	r := newFakeResolver()
 	r.set("play.example.com", "gost=https://config.example.com/config.json;")
