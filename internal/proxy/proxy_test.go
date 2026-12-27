@@ -158,7 +158,9 @@ func TestMalformedHandshakeClosed(t *testing.T) {
 func TestPauseResume(t *testing.T) {
 	s := startTestServer(t, Options{Discovery: &fakeDiscovery{}, Tunnels: &fakeTunnels{}})
 	addr := s.Snapshot().Listening
-	s.opts.ListenAddr = addr
+	if err := s.Rebind(addr); err != nil {
+		t.Fatalf("rebind to %s: %v", addr, err)
+	}
 	s.Pause()
 	if c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
 		c.Close()

@@ -73,61 +73,23 @@ type Snapshot struct {
 	LastError string `json:"lastError"`
 }
 
-// Server is the local Minecraft proxy.
+// Lock order: life.mu > tracker.mu > status.mu. The limits, throttle, and
+// discovery collaborators are leaves.
 type Server struct {
 	opts Options
 	log  *logging.Logger
 
-	mu          sync.Mutex
-	listener    *listenerState
-	started     bool
-	closed      bool
-	paused      bool
-	bindErr     string
-	lastHost    string
-	tunnel      string
-	crypt       string
-	mode        string
-	mtu         int
-	key         string
-	lastErr     string
-	active      int
-	connected   int
-	totalConns  uint64
-	statusConns uint64
-	loginConns  uint64
-	conns       map[net.Conn]struct{}
-	tunnelConns map[net.Conn]struct{}
-	warned      map[string]bool
-	wg          sync.WaitGroup
-
-	global       chan struct{}
-	domainMu     sync.Mutex
-	domains      map[string]*domainLimit
-	statusBucket *bucket
-	globalStatus *bucket
-	statusHosts  map[string]*hostBucket
-
-	discMu      sync.Mutex
-	discovering map[string]bool
-	discErr     map[string]error
-
-	serverWG sync.WaitGroup
+	life     *lifecycle
+	tracker  *connTracker
+	status   *statusState
+	limits   *limiter
+	throttle *statusThrottle
+	disc     *discoveryCoord
 }
 
 type listenerState struct {
 	ln   net.Listener
 	stop chan struct{}
-}
-
-type domainLimit struct {
-	sem  chan struct{}
-	refs int
-}
-
-type hostBucket struct {
-	b        *bucket
-	lastUsed time.Time
 }
 
 // New creates a proxy. Call Start to bind.
@@ -160,88 +122,56 @@ func New(opts Options) *Server {
 		opts.GlobalStatusBurst = 50
 	}
 	s := &Server{
-		opts:         opts,
-		log:          opts.Logger,
-		conns:        make(map[net.Conn]struct{}),
-		tunnelConns:  make(map[net.Conn]struct{}),
-		warned:       make(map[string]bool),
-		global:       make(chan struct{}, opts.GlobalLimit),
-		domains:      make(map[string]*domainLimit),
-		statusBucket: &bucket{rate: opts.StatusPerSecond, burst: opts.StatusBurst, tokens: opts.StatusBurst},
-		globalStatus: &bucket{rate: opts.GlobalStatusPerSecond, burst: opts.GlobalStatusBurst, tokens: opts.GlobalStatusBurst},
-		statusHosts:  make(map[string]*hostBucket),
-		discovering:  make(map[string]bool),
-		discErr:      make(map[string]error),
+		opts: opts,
+		log:  opts.Logger,
 	}
+	s.life = newLifecycle(&s.opts.ListenAddr, func(ls *listenerState) {
+		go s.acceptLoop(ls)
+	})
+	s.tracker = newConnTracker()
+	s.status = newStatusState()
+	s.limits = newLimiter(opts.GlobalLimit, opts.PerDomainLimit)
+	s.throttle = newStatusThrottle(opts.StatusPerSecond, opts.StatusBurst, opts.GlobalStatusPerSecond, opts.GlobalStatusBurst)
+	s.disc = newDiscoveryCoord(opts.Discovery, opts.DiscoveryTimeout, opts.Logger)
 	return s
 }
 
 // Start binds the listener and starts accepting.
 func (s *Server) Start() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return errors.New("proxy is closed")
-	}
-	if s.listener != nil {
-		return nil
-	}
-	if err := s.listenLocked(); err != nil {
-		return err
-	}
-	return nil
+	return s.applyListenResult(s.life.start(s.status.setLastError))
 }
 
-func (s *Server) listenLocked() error {
-	addr := s.opts.ListenAddr
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		s.setErrorLocked(err)
-		return err
+func (s *Server) applyListenResult(res listenResult) error {
+	if res.addr != nil {
+		s.log.Infof("listening on %s", res.addr)
 	}
-	ip := net.ParseIP(host)
-	if ip == nil || ip.To4() == nil || !ip.IsLoopback() {
-		err = fmt.Errorf("listen address %q is not an IPv4 loopback address", addr)
-		s.setErrorLocked(err)
-		return err
+	if res.resumed {
+		s.log.Infof("proxy resumed")
 	}
-	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
-	if err != nil {
-		s.setErrorLocked(err)
-		return err
+	if res.bindFailed {
+		s.log.Errorf("%v", res.err)
 	}
-	ls := &listenerState{ln: ln, stop: make(chan struct{})}
-	s.listener = ls
-	s.bindErr = ""
-	s.started = true
-	s.serverWG.Add(1)
-	go s.acceptLoop(ls)
-	s.log.Infof("listening on %s", ln.Addr())
-	return nil
+	return res.err
 }
 
 // Close stops the listener, closes active client connections, and waits
 // briefly for handlers to finish.
 func (s *Server) Close() error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	closedNow, conns, tunnels := s.life.beginClose(s.tracker.collectConns)
+	if !closedNow {
 		return nil
 	}
-	s.closed = true
-	s.stopListenerLocked()
-	for c := range s.conns {
+	for _, c := range conns {
 		c.Close()
 	}
-	for c := range s.tunnelConns {
+	for _, c := range tunnels {
 		c.Close()
 	}
-	s.mu.Unlock()
 
 	done := make(chan struct{})
 	go func() {
-		s.serverWG.Wait()
-		s.wg.Wait()
+		s.life.waitAccept()
+		s.tracker.waitHandlers()
 		close(done)
 	}()
 	select {
@@ -254,130 +184,47 @@ func (s *Server) Close() error {
 
 // Pause stops accepting new connections. Active connections continue.
 func (s *Server) Pause() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.paused {
-		return
+	if s.life.pause() {
+		s.log.Infof("proxy paused")
 	}
-	s.paused = true
-	s.stopListenerLocked()
-	s.log.Infof("proxy paused")
 }
 
 // RetryListen attempts to bind again after a failed Start. It does nothing if
 // the proxy is already listening, paused, or closed.
 func (s *Server) RetryListen() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.paused || s.listener != nil {
-		return nil
-	}
-	return s.listenLocked()
+	return s.applyListenResult(s.life.retry(s.status.setLastError))
 }
 
 // Resume starts accepting again.
 func (s *Server) Resume() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return errors.New("proxy is closed")
-	}
-	if !s.paused {
-		if s.listener == nil {
-			return s.listenLocked()
-		}
-		return nil
-	}
-	s.paused = false
-	if err := s.listenLocked(); err != nil {
-		return err
-	}
-	s.log.Infof("proxy resumed")
-	return nil
+	return s.applyListenResult(s.life.resume(s.status.setLastError))
 }
 
 // Rebind stops the current listener and binds a new loopback address.
 func (s *Server) Rebind(addr string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return errors.New("proxy is closed")
-	}
-	s.opts.ListenAddr = addr
-	s.stopListenerLocked()
-	if s.paused {
-		return nil
-	}
-	return s.listenLocked()
+	return s.applyListenResult(s.life.rebind(addr, s.status.setLastError))
 }
 
-func (s *Server) stopListenerLocked() {
-	if s.listener == nil {
-		return
-	}
-	close(s.listener.stop)
-	s.listener.ln.Close()
-	s.listener = nil
-}
-
-// Snapshot returns the current UI state.
+// Snapshot returns the current UI state. It acquires locks in the fixed order
+// life.mu > tracker.mu > status.mu. The limits, throttle, and discovery
+// collaborators are leaves and are never acquired while holding these locks.
 func (s *Server) Snapshot() Snapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	state := "Waiting"
-	switch {
-	case s.closed:
-		state = "Stopped"
-	case s.bindErr != "":
-		state = "Error"
-	case !s.started:
-		state = "Starting"
-	case s.paused:
-		state = "Paused"
-	case s.active > 0 && s.connected > 0:
-		state = "Connected"
-	case s.active > 0:
-		state = "Connecting"
-	}
-	listening := ""
-	if s.listener != nil {
-		listening = s.listener.ln.Addr().String()
-	}
-	return Snapshot{
-		State:     state,
-		Listening: listening,
-		LastHost:  s.lastHost,
-		Tunnel:    s.tunnel,
-		Crypt:     s.crypt,
-		Mode:      s.mode,
-		MTU:       s.mtu,
-		Key:       s.key,
-		Active:    s.active,
-		LastError: s.lastErr,
-	}
+	s.life.mu.Lock()
+	defer s.life.mu.Unlock()
+	s.tracker.mu.Lock()
+	defer s.tracker.mu.Unlock()
+	s.status.mu.Lock()
+	defer s.status.mu.Unlock()
+	return buildSnapshot(s.life.viewLocked(), s.tracker.viewLocked(), s.status.viewLocked())
 }
 
 // Stats returns the current connection counters.
 func (s *Server) Stats() Stats {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return Stats{
-		Active:    s.active,
-		Connected: s.connected,
-		Total:     s.totalConns,
-		Status:    s.statusConns,
-		Login:     s.loginConns,
-	}
-}
-
-func (s *Server) setErrorLocked(err error) {
-	s.bindErr = err.Error()
-	s.lastErr = truncate(err.Error(), 512)
-	s.log.Errorf("%v", err)
+	return s.tracker.stats()
 }
 
 func (s *Server) acceptLoop(ls *listenerState) {
-	defer s.serverWG.Done()
+	defer s.life.acceptDone()
 	var backoff time.Duration
 	for {
 		conn, err := ls.ln.Accept()
@@ -417,80 +264,34 @@ func (s *Server) acceptLoop(ls *listenerState) {
 	}
 }
 
-// startHandler registers a connection under the same lock as Close, so a
-// shutdown cannot start a handler after the drain has begun.
+// startHandler registers a connection under the same lifecycle gate as Close,
+// so a shutdown cannot start a handler after the drain has begun.
 func (s *Server) startHandler(conn net.Conn, ls *listenerState) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.listener != ls {
-		return false
-	}
-	s.conns[conn] = struct{}{}
-	s.active++
-	s.totalConns++
-	s.wg.Add(1)
-	return true
+	return s.life.acceptHandler(ls, func() { s.tracker.addHandler(conn) })
 }
 
-func (s *Server) acquireGlobal() bool {
-	select {
-	case s.global <- struct{}{}:
-		return true
-	default:
-		return false
-	}
-}
+func (s *Server) acquireGlobal() bool { return s.limits.acquireGlobal() }
 
-func (s *Server) releaseGlobal() { <-s.global }
+func (s *Server) releaseGlobal() { s.limits.releaseGlobal() }
 
-func (s *Server) track(conn net.Conn, add bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if add {
-		s.conns[conn] = struct{}{}
-		s.active++
-		return
-	}
-	delete(s.conns, conn)
-	s.active--
-}
+func (s *Server) track(conn net.Conn) { s.tracker.track(conn) }
 
-func (s *Server) acquireDomain(host string) bool {
-	s.domainMu.Lock()
-	defer s.domainMu.Unlock()
-	d := s.domains[host]
-	if d == nil {
-		d = &domainLimit{sem: make(chan struct{}, s.opts.PerDomainLimit)}
-		s.domains[host] = d
-	}
-	select {
-	case d.sem <- struct{}{}:
-		d.refs++
-		return true
-	default:
-		return false
-	}
-}
+func (s *Server) acquireDomain(host string) bool { return s.limits.acquireDomain(host) }
 
-func (s *Server) releaseDomain(host string) {
-	s.domainMu.Lock()
-	defer s.domainMu.Unlock()
-	d := s.domains[host]
-	if d == nil {
-		return
-	}
-	select {
-	case <-d.sem:
-	default:
-	}
-	d.refs--
-	if d.refs <= 0 {
-		delete(s.domains, host)
-	}
+func (s *Server) releaseDomain(host string) { s.limits.releaseDomain(host) }
+
+// recordConnection acquires locks in the fixed order tracker.mu > status.mu.
+// The full lock order is life.mu > tracker.mu > status.mu; limits, throttle,
+// and discovery are leaves.
+func (s *Server) recordConnection(host string, isStatus bool) {
+	s.tracker.mu.Lock()
+	defer s.tracker.mu.Unlock()
+	s.tracker.recordConnectionLocked(isStatus)
+	s.status.setHost(host)
 }
 
 func (s *Server) handle(conn net.Conn) {
-	defer s.wg.Done()
+	defer s.tracker.handlerDone()
 	defer s.releaseGlobal()
 	host := ""
 	domainHeld := false
@@ -503,7 +304,7 @@ func (s *Server) handle(conn net.Conn) {
 			s.releaseDomain(host)
 		}
 		conn.Close()
-		s.track(conn, false)
+		s.track(conn)
 	}()
 
 	br := bufio.NewReaderSize(conn, mcproto.MaxFrame)
@@ -520,14 +321,7 @@ func (s *Server) handle(conn net.Conn) {
 		return
 	}
 	domainHeld = true
-	s.mu.Lock()
-	s.lastHost = host
-	if hs.NextState == 1 {
-		s.statusConns++
-	} else {
-		s.loginConns++
-	}
-	s.mu.Unlock()
+	s.recordConnection(host, hs.NextState == 1)
 
 	s.log.Infof("connection from %s: host=%s protocol=%d state=%d legacy=%v",
 		conn.RemoteAddr(), host, hs.ProtocolVersion, hs.NextState, hs.Legacy)
@@ -651,26 +445,13 @@ func (s *Server) forward(conn net.Conn, br *bufio.Reader, cfg config.Config, hos
 		s.opts.OnHost(host)
 	}
 
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	if !s.life.whileOpen(func() {
+		s.tracker.addTunnel(tunnel)
+		s.status.setTunnel(cfg)
+	}) {
 		return
 	}
-	s.connected++
-	s.tunnel = net.JoinHostPort(cfg.Host, fmt.Sprint(cfg.Port))
-	mode := cfg.Mode
-	if mode == "" {
-		mode = "default"
-	}
-	s.crypt, s.mode, s.mtu, s.key = cfg.Crypt, mode, cfg.MTU, config.RedactedKey(cfg.Key)
-	s.tunnelConns[tunnel] = struct{}{}
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.tunnelConns, tunnel)
-		s.connected--
-		s.mu.Unlock()
-	}()
+	defer s.tracker.removeTunnel(tunnel)
 
 	if len(replay) > 0 {
 		// Replay only the exact bytes the handshake parser consumed; any
@@ -691,57 +472,20 @@ func (s *Server) discover(ctx context.Context, host, fallback string) (config.Co
 }
 
 func (s *Server) startDiscovery(host, fallback string) {
-	s.discMu.Lock()
-	if s.discovering[host] {
-		s.discMu.Unlock()
-		return
-	}
-	s.discovering[host] = true
-	s.discMu.Unlock()
-
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), s.opts.DiscoveryTimeout+5*time.Second)
-		defer cancel()
-		cfg, err := s.opts.Discovery.Get(ctx, host, fallback)
-		s.discMu.Lock()
-		delete(s.discovering, host)
-		if err != nil {
-			if len(s.discErr) >= 256 {
-				clear(s.discErr)
-			}
-			s.discErr[host] = err
-		} else {
-			delete(s.discErr, host)
-		}
-		s.discMu.Unlock()
-		if err != nil {
-			s.log.Warnf("discovery for %s failed: %v", host, err)
-		} else {
-			s.log.Infof("discovery for %s: %s", host, cfg)
-		}
-	}()
+	s.disc.start(host, fallback)
 }
 
 func (s *Server) recentDiscoveryError(host string) error {
-	s.discMu.Lock()
-	defer s.discMu.Unlock()
-	return s.discErr[host]
+	return s.disc.recentError(host)
 }
 
 func (s *Server) warnConfig(host string, cfg config.Config) {
 	if len(cfg.Warnings) == 0 {
 		return
 	}
-	s.mu.Lock()
-	if s.warned[host] {
-		s.mu.Unlock()
+	if !s.status.markWarned(host) {
 		return
 	}
-	if len(s.warned) >= 1024 {
-		clear(s.warned)
-	}
-	s.warned[host] = true
-	s.mu.Unlock()
 	for _, w := range cfg.Warnings {
 		s.log.Warnf("%s: %s", host, w)
 	}
@@ -752,36 +496,12 @@ func (s *Server) fail(host, stage string, err error) {
 	if host != "" {
 		msg = fmt.Sprintf("%s: %s: %v", host, stage, err)
 	}
-	s.mu.Lock()
-	s.lastErr = truncate(msg, 512)
-	s.mu.Unlock()
+	s.status.setLastError(msg)
 	s.log.Errorf("%s", msg)
 }
 
 func (s *Server) allowStatus(host string) bool {
-	now := time.Now()
-	if !s.globalStatus.allow(now) {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	hb := s.statusHosts[host]
-	if hb == nil {
-		hb = &hostBucket{b: &bucket{rate: s.opts.StatusPerSecond, burst: s.opts.StatusBurst, tokens: s.opts.StatusBurst}}
-		if len(s.statusHosts) >= 1024 {
-			clear(s.statusHosts)
-		}
-		s.statusHosts[host] = hb
-	}
-	hb.lastUsed = now
-	return hb.b.allow(now)
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
+	return s.throttle.allow(host)
 }
 
 // pipe copies both directions with half-close where the connection supports
