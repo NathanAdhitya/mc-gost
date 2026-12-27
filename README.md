@@ -2,6 +2,8 @@
 
 mc-gost is a performance-enhancing local Minecraft Java Edition proxy built on top of [GOST](https://github.com/go-gost/gost). Minecraft TCP packets (mostly version agnostic, tested with vanilla 26.4) is tunneled through the [KCP](https://github.com/skywind3000/kcp/blob/master/README.en.md) protocol to minimize "lag" under lossy network connections. KCP trades off bandwidth for lower latency by sending redundant packets and having a more aggressive resend timer. Leading to an overall lower perceived latency/less ping spikes on a lossy network compared to TCP.
 
+NOTE: This proxy **requires server-side support**! If you are unsure, ask your server operator about it.
+
 ## Why?
 
 This is mostly an attempt at solving crappy performance when playing Minecraft when:
@@ -24,7 +26,7 @@ universal Fabric/NeoForge mod (that launches the headless binary for you).
 
 ### Quick Start - mod (Fabric or NeoForge, Minecraft 1.20.5+)
 
-1. Download `mc-gost-mod-<tag>.jar` from a GitHub Release and place it in your
+1. Download `mc-gost-mod-<tag>.jar` from a GitHub Release (or Modrinth) and place it in your
    Minecraft `mods` folder. The same JAR supports Fabric and NeoForge clients.
 2. Start Minecraft. On first launch the mod creates
    `config/mc-gost.properties` with `enabled=true`, listen port `25565`, and
